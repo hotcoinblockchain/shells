@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Debian/Ubuntu 系统备份与迁移脚本
-# 备份：/root、/home、/usr/local、常见服务目录与配置、APT/服务/crontab 元数据
-# 恢复：安装手动安装的 APT 包、还原文件与 crontab、恢复 systemd enable 状态
-# 默认备份存在的 /etc/firewalld 永久配置目录，随文件恢复还原，由管理员检查后应用。
+# 备份：root 的 .ssh、fstab、Nginx/Tinyproxy/firewalld 配置、crontab 和迁移元数据
+# 恢复：安装源机已安装的四项服务、还原并检查配置、恢复服务启用和运行状态
 
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -10,9 +9,11 @@ umask 077
 
 readonly SCRIPT_NAME="${0##*/}"
 readonly SCRIPT_VERSION="1.0.0"
+readonly APT_SERVICE_POLICY="/usr/sbin/policy-rc.d"
 
 TEMP_DIR=""
 PARTIAL_ARCHIVE=""
+SERVICE_POLICY_TEMP=""
 ASSUME_YES=false
 DRY_RUN=false
 
@@ -20,7 +21,18 @@ log()  { printf '[INFO] %s\n' "$*" >&2; }
 warn() { printf '[WARN] %s\n' "$*" >&2; }
 die()  { printf '[ERROR] %s\n' "$*" >&2; exit 1; }
 
+remove_service_policy() {
+  [[ -n "$SERVICE_POLICY_TEMP" ]] || return 0
+  if [[ ! -L "$APT_SERVICE_POLICY" && "$APT_SERVICE_POLICY" -ef "$SERVICE_POLICY_TEMP" ]]; then
+    rm -f -- "$APT_SERVICE_POLICY"
+  fi
+  rm -f -- "$SERVICE_POLICY_TEMP"
+  SERVICE_POLICY_TEMP=""
+}
+
 cleanup() {
+  [[ "$BASH_SUBSHELL" -eq 0 ]] || return 0
+  remove_service_policy
   if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" ]]; then
     rm -rf -- "${TEMP_DIR}"
   fi
@@ -30,6 +42,8 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'die "第 ${LINENO} 行执行失败"' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 usage() {
   cat <<'EOF'
@@ -49,22 +63,24 @@ usage() {
 
 恢复选项：
   -a, --archive FILE         要恢复的备份包
-      --skip-packages        不通过 apt 安装原机器的手动安装包
+      --skip-packages        不安装源机已安装的 nginx、tinyproxy、cron、firewalld
                              默认跳过目标 APT 找不到或没有安装候选的包，并列出清单
       --skip-files           不恢复文件
       --skip-crontabs        不恢复用户 crontab
-      --skip-services        不恢复 systemd enable 状态
+      --skip-services        不按备份校正选定服务的启用和运行状态
       --dry-run              只显示恢复计划，不做任何更改
   -y, --yes                  不询问确认（适合自动化）
 
 inspect 只读取备份包，显示来源机器、时间、系统版本和内容概要。
 
 默认文件范围：
-  /root /home /usr/local /opt /srv /var/www，以及 /etc 下的 APT、SSH、
-  systemd、cron、sudo、网络、防火墙、Web、数据库、容器等常见配置。
-  /etc/firewalld 存在时默认备份整个永久配置目录，无需额外选项或运行服务。
-  该目录随常规文件恢复还原。--skip-files 跳过文件恢复，--dry-run 仅预览。
-  恢复后请人工检查并应用 firewalld 配置。
+  /root/.ssh /etc/fstab /etc/crontab
+  /etc/nginx/nginx.conf /etc/nginx/sites-available/default /etc/nginx/conf.d
+  /etc/tinyproxy /etc/firewalld（存在时备份整个配置目录）
+  用户 crontab 仍通过 crontab 命令导出并保存到备份元数据。
+  其他文件或目录可用 --include 添加，例如 --include /home/alice/.ssh。
+  恢复按源机安装记录选服务，校验配置后按源机记录启用和运行服务。
+  firewalld 的规则可能影响管理连接，请先核对目标机的网卡与管理端口。
 
 --include-service-data 还会尝试包含：
   /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/docker
@@ -163,10 +179,16 @@ collect_metadata() {
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
-    systemctl list-unit-files --type=service --state=enabled --no-legend --no-pager \
-      2>/dev/null | awk '{print $1}' >"${meta_dir}/systemd/enabled-services.txt" || true
-    systemctl list-units --type=service --state=running --no-legend --no-pager \
-      2>/dev/null | awk '{print $1}' >"${meta_dir}/systemd/running-services.txt" || true
+    if ! systemctl list-unit-files --type=service --state=enabled --no-legend --no-pager \
+      2>/dev/null | awk '{print $1}' >"${meta_dir}/systemd/enabled-services.txt"; then
+      rm -f -- "${meta_dir}/systemd/enabled-services.txt"
+      warn "未能记录源机的服务启用状态"
+    fi
+    if ! systemctl list-units --type=service --state=running --no-legend --no-pager \
+      2>/dev/null | awk '{print $1}' >"${meta_dir}/systemd/running-services.txt"; then
+      rm -f -- "${meta_dir}/systemd/running-services.txt"
+      warn "未能记录源机的服务运行状态"
+    fi
     systemctl list-timers --all --no-pager >"${meta_dir}/systemd/timers.txt" 2>&1 || true
   fi
 
@@ -250,21 +272,9 @@ backup_main() {
   collect_metadata "${bundle_meta}"
 
   local -a default_paths=(
-    /root /home /usr/local /opt /srv /var/www
-    /etc/apt /etc/ssh /etc/sudoers /etc/sudoers.d
-    /etc/crontab /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.monthly /etc/cron.weekly
-    /etc/systemd/system /etc/default /etc/environment /etc/profile.d
-    /etc/sysctl.conf /etc/sysctl.d /etc/security/limits.conf /etc/security/limits.d
-    /etc/modules-load.d /etc/modprobe.d /etc/logrotate.conf /etc/logrotate.d
-    /etc/rsyslog.conf /etc/rsyslog.d
-    /etc/hosts /etc/hostname /etc/fstab /etc/crypttab /etc/resolv.conf /etc/exports
-    /etc/netplan /etc/NetworkManager/system-connections
-    /etc/ufw /etc/firewalld /etc/fail2ban
-    /etc/nginx /etc/apache2 /etc/php /etc/haproxy /etc/keepalived
-    /etc/mysql /etc/postgresql /etc/redis /etc/redis.conf /etc/mongod.conf
-    /etc/docker /etc/containerd /etc/rabbitmq
-    /etc/letsencrypt /etc/certbot /etc/supervisor /etc/supervisord.conf
-    /var/spool/cron
+    /root/.ssh /etc/fstab /etc/crontab
+    /etc/nginx/nginx.conf /etc/nginx/sites-available/default /etc/nginx/conf.d
+    /etc/tinyproxy /etc/firewalld
   )
   local path
   for path in "${default_paths[@]}" "${extra_includes[@]}"; do
@@ -388,9 +398,28 @@ inspect_main() {
   printf '\n--- 内容概要 ---\n'
   printf '压缩包大小: %s\n' "$(du -h -- "${archive}" | awk '{print $1}')"
   printf '归档条目数: %s\n' "$(list_archive "${archive}" | wc -l | tr -d ' ')"
-  printf '手动 APT 包: %s\n' "$(wc -l <"${TEMP_DIR}/.system-migrate/apt/manual-packages.txt" 2>/dev/null || printf 0)"
-  printf '启用的服务: %s\n' "$(wc -l <"${TEMP_DIR}/.system-migrate/systemd/enabled-services.txt" 2>/dev/null || printf 0)"
+  printf '待迁移服务包:\n'
+  list_migratable_packages "${TEMP_DIR}/.system-migrate/apt/dpkg-packages.tsv"
   printf '用户 crontab: %s\n' "$(find "${TEMP_DIR}/.system-migrate/crontabs" -type f 2>/dev/null | wc -l | tr -d ' ')"
+}
+
+list_migratable_packages() {
+  local inventory="$1"
+  if [[ ! -r "$inventory" ]]; then
+    warn "备份缺少 dpkg 安装清单，无法确认源机安装的服务包"
+    return 0
+  fi
+  awk -F '\t' '
+    $4 ~ /^.i[[:space:]]*$/ {
+      sub(/:[^:]+$/, "", $1)
+      if ($1 ~ /^nginx-(core|full|light|extras)$/) $1 = "nginx"
+      installed[$1] = 1
+    }
+    END {
+      n = split("nginx tinyproxy cron firewalld", wanted, " ")
+      for (i = 1; i <= n; i++) if (installed[wanted[i]]) print wanted[i]
+    }
+  ' "$inventory"
 }
 
 install_apt_batch() {
@@ -401,8 +430,10 @@ install_apt_batch() {
 
   while ((${#packages[@]})); do
     # Let APT resolve aliases and virtual packages before deciding what to skip.
-    if diagnostics="$(LC_ALL=C apt-get -s install --no-install-recommends "${packages[@]}" 2>&1)"; then
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    # Handle simulation errors here. The subshell must not run restore cleanup.
+    if diagnostics="$(trap - ERR EXIT; LC_ALL=C apt-get -s install --no-install-recommends "${packages[@]}" 2>&1)"; then
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
+        apt-get install -y --no-install-recommends "${packages[@]}"
       return
     else
       rc=$?
@@ -464,27 +495,53 @@ install_apt_batch() {
   done
 }
 
-install_apt_packages() {
-  local package_file="$1"
-  [[ -s "${package_file}" ]] || { warn "没有可恢复的 APT 包清单"; return 0; }
-  command -v apt-get >/dev/null 2>&1 || { warn "目标系统没有 apt-get，跳过软件安装"; return 0; }
+package_is_installed() {
+  local status
+  status="$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)"
+  [[ "$status" == installed ]]
+}
+
+install_missing_services() {
+  local reconcile_services="$1" package unit state
+  shift
+  local skipped_file="${TEMP_DIR}/apt-skipped-packages.txt"
+  local -a missing=()
+  for package in "$@"; do
+    if ! package_is_installed "$package"; then
+      missing+=("$package")
+    fi
+  done
+  [[ ${missing[0]+set} ]] || return 0
+  require_command apt-get
+  [[ ! -e "$APT_SERVICE_POLICY" && ! -L "$APT_SERVICE_POLICY" ]] \
+    || die "已存在 ${APT_SERVICE_POLICY}。请先按目标机策略安装所需服务，再用 --skip-packages 恢复。"
 
   log "更新 APT 索引"
   DEBIAN_FRONTEND=noninteractive apt-get -o APT::Update::Error-Mode=any update
 
-  local -a batch=()
-  local package skipped_file="${TEMP_DIR}/apt-skipped-packages.txt"
-  while IFS= read -r package || [[ -n "${package}" ]]; do
-    [[ "${package}" =~ ^[a-zA-Z0-9][a-zA-Z0-9+.:~-]*$ ]] || continue
-    batch+=("${package}")
-    if ((${#batch[@]} >= 100)); then
-      install_apt_batch "$skipped_file" "${batch[@]}"
-      batch=()
-    fi
-  done <"${package_file}"
-  if ((${#batch[@]})); then
-    install_apt_batch "$skipped_file" "${batch[@]}"
+  # Ubuntu package hooks use policy-rc.d to check whether a service may start.
+  # Publish the executable atomically without overwriting an administrator's policy.
+  SERVICE_POLICY_TEMP="$(mktemp "${APT_SERVICE_POLICY%/*}/.system-migrate-policy.XXXXXXXX")"
+  printf '#!/bin/sh\nexit 101\n' >"$SERVICE_POLICY_TEMP"
+  chmod 0755 "$SERVICE_POLICY_TEMP"
+  ln -T -- "$SERVICE_POLICY_TEMP" "$APT_SERVICE_POLICY" || die "无法创建临时 APT 服务策略"
+  install_apt_batch "$skipped_file" "${missing[@]}"
+  remove_service_policy
+
+  # Maintainer scripts can create boot links independently of policy-rc.d.
+  # Clear the new defaults until the restored configuration has been checked.
+  if ${reconcile_services}; then
+    for package in "${missing[@]}"; do
+      package_is_installed "$package" || continue
+      unit="${package}.service"
+      state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+      case "$state" in
+        enabled) systemctl disable "$unit" ;;
+        enabled-runtime) systemctl --runtime disable "$unit" ;;
+      esac
+    done
   fi
+
   if [[ -s "$skipped_file" ]]; then
     warn "以下 APT 包在目标系统无可安装版本，已跳过："
     LC_ALL=C sort -u "$skipped_file" >&2
@@ -492,7 +549,7 @@ install_apt_packages() {
 }
 
 restore_files() {
-  local archive="$1"
+  local archive="$1" selected="$2" package
   log "还原文件到 /（保留权限、ACL、扩展属性与数字 UID/GID）"
   local -a extract_args=(
     --extract --preserve-permissions --numeric-owner --acls --xattrs
@@ -500,6 +557,14 @@ restore_files() {
     --exclude='.system-migrate' --exclude='.system-migrate/*'
     --exclude='./.system-migrate' --exclude='./.system-migrate/*'
   )
+  # Older archives include systemd's boot links. Reconcile the selected
+  # services after validation instead of restoring their links with tar.
+  while IFS= read -r package; do
+    extract_args+=(
+      --exclude="etc/systemd/system/*.wants/${package}.service"
+      --exclude="etc/systemd/system/*.requires/${package}.service"
+    )
+  done <"$selected"
   case "$(archive_type "${archive}")" in
     tar)    tar "${extract_args[@]}" --file "${archive}" ;;
     tar.gz) tar "${extract_args[@]}" --gzip --file "${archive}" ;;
@@ -523,24 +588,110 @@ restore_crontabs() {
   done
 }
 
-restore_services() {
-  local service_file="$1" service
-  [[ -s "${service_file}" ]] || return 0
-  command -v systemctl >/dev/null 2>&1 || { warn "目标系统没有 systemctl，跳过服务状态恢复"; return 0; }
-  systemctl daemon-reload
-  while IFS= read -r service || [[ -n "${service}" ]]; do
-    [[ "${service}" =~ ^[a-zA-Z0-9@_.:-]+\.service$ ]] || continue
-    if systemctl cat "${service}" >/dev/null 2>&1; then
-      systemctl enable "${service}" || warn "无法启用服务：${service}"
-    else
-      warn "目标系统不存在服务：${service}"
+validate_cron_config() {
+  local config="/etc/crontab" scratch="${TEMP_DIR}/system-crontab.check"
+  local users="${TEMP_DIR}/system-crontab.users" user help
+  [[ -e "$config" ]] || return 0
+  require_command crontab
+  # Convert system entries to user format for the native syntax check.
+  : >"$users"
+  awk -v users="$users" '
+    /^[[:space:]]*(#|$)/ || /^[[:space:]]*[[:alnum:]_]+[[:space:]]*=/ { print; next }
+    {
+      fields = ($1 ~ /^@/ ? 1 : 5)
+      if (NF < fields + 2) {
+        printf "/etc/crontab:%d: 缺少用户或命令字段\n", NR > "/dev/stderr"
+        exit 1
+      }
+      print $(fields + 1) >> users
+      for (i = 1; i <= fields; i++) printf "%s ", $i
+      print "/bin/true"
+    }
+  ' "$config" >"$scratch"
+  while IFS= read -r user; do
+    id -- "$user" >/dev/null 2>&1 || die "$config 引用了目标机不存在的用户：$user"
+  done <"$users"
+  help="$(LC_ALL=C crontab -h 2>&1 || true)"
+  if [[ "$help" == *'[-n]'* ]]; then
+    crontab -n -u root "$scratch"
+  else
+    warn "当前 crontab 无离线语法检查选项，仅检查了 /etc/crontab 的字段与用户"
+  fi
+}
+
+validate_service_configs() {
+  local selected="$1" validated="$2" package unit
+  : >"$validated"
+  while IFS= read -r package; do
+    unit="${package}.service"
+    if ! systemctl cat "$unit" >/dev/null 2>&1; then
+      warn "目标机没有 ${unit}，跳过配置校验和状态恢复"
+      continue
     fi
-  done <"${service_file}"
+    log "校验 $unit 的配置"
+    case "$package" in
+      nginx) nginx -t ;;
+      firewalld) firewall-offline-cmd --check-config ;;
+      cron) validate_cron_config ;;
+      tinyproxy)
+        # The Ubuntu build has no offline test mode. Never launch a listener here.
+        if ! awk '
+          tolower($1) == "port" {
+            if (NF != 2 || $2 !~ /^[0-9]+$/ || $2 < 1 || $2 > 65535) bad = 1
+            found = 1
+          }
+          END { exit (bad || !found) }
+        ' /etc/tinyproxy/tinyproxy.conf; then
+          die "Tinyproxy 配置不可读或 Port 无效"
+        fi
+        warn "Tinyproxy 已检查配置文件和 Port，完整语法由守护进程启动时校验"
+        ;;
+    esac
+    printf '%s\n' "$unit" >>"$validated"
+  done <"$selected"
+}
+
+restore_services() {
+  local validated="$1" service_dir="$2" reload_configs="$3" unit state
+  [[ -s "$validated" ]] || return 0
+  if [[ ! -f "$service_dir/enabled-services.txt" ]]; then
+    warn "备份缺少源机服务启用状态，保留目标机的启用状态"
+  fi
+  if [[ ! -f "$service_dir/running-services.txt" ]]; then
+    warn "备份缺少源机服务运行状态，保留目标机的运行状态"
+  fi
+  while IFS= read -r unit; do
+    if [[ -f "$service_dir/running-services.txt" ]]; then
+      if grep -Fxq -- "$unit" "$service_dir/running-services.txt"; then
+        if ${reload_configs} && systemctl is-active --quiet "$unit"; then
+          systemctl reload-or-restart "$unit"
+        else
+          systemctl start "$unit"
+        fi
+        systemctl is-active --quiet "$unit" || die "$unit 未进入运行状态"
+      elif systemctl is-active --quiet "$unit"; then
+        systemctl stop "$unit"
+      fi
+    fi
+    if [[ -f "$service_dir/enabled-services.txt" ]]; then
+      if grep -Fxq -- "$unit" "$service_dir/enabled-services.txt"; then
+        systemctl enable "$unit"
+      else
+        state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+        case "$state" in
+          enabled) systemctl disable "$unit" ;;
+          enabled-runtime) systemctl --runtime disable "$unit" ;;
+        esac
+      fi
+    fi
+  done <"$validated"
 }
 
 restore_main() {
   local archive=""
   local do_packages=true do_files=true do_crontabs=true do_services=true
+  local meta_dir selected validated package
+  local -a packages=()
   while (($#)); do
     case "$1" in
       -a|--archive) [[ $# -ge 2 ]] || die "$1 缺少参数"; archive="$2"; shift 2 ;;
@@ -558,13 +709,21 @@ restore_main() {
   require_command tar
   validate_archive "${archive}"
   extract_metadata "${archive}"
-  show_manifest "${TEMP_DIR}/.system-migrate/manifest"
+  meta_dir="${TEMP_DIR}/.system-migrate"
+  selected="${TEMP_DIR}/migration-packages.txt"
+  validated="${TEMP_DIR}/validated-services.txt"
+  show_manifest "${meta_dir}/manifest"
+  list_migratable_packages "${meta_dir}/apt/dpkg-packages.tsv" >"$selected"
+  while IFS= read -r package; do
+    packages+=("$package")
+  done <"$selected"
 
   printf '\n--- 恢复计划 ---\n'
   printf '安装 APT 软件: %s\n' "${do_packages}"
+  printf '源机已安装的迁移服务: %s\n' "$(paste -sd ' ' "$selected")"
   printf '覆盖还原文件: %s\n' "${do_files}"
   printf '恢复 crontab:  %s\n' "${do_crontabs}"
-  printf '启用服务:     %s\n' "${do_services}"
+  printf '恢复服务状态: %s\n' "${do_services}"
   printf '目标主机:     %s\n' "$(hostname -f 2>/dev/null || hostname)"
 
   if ${DRY_RUN}; then
@@ -575,23 +734,36 @@ restore_main() {
   require_root
   warn "恢复会安装软件并覆盖目标机上的同名文件。建议先对目标机做快照。"
   warn "用户账号数据库不会自动覆盖；不存在的用户需先创建，避免 UID/GID 不一致。"
+  if ${do_services} && grep -Fxq 'firewalld' "$selected"; then
+    warn "按源机状态应用 firewalld 可能影响当前连接，请先核对网卡、zone 和管理端口。"
+  fi
   confirm "确认执行上述恢复计划吗？" || die "操作已取消"
 
-  if ${do_packages}; then
-    install_apt_packages "${TEMP_DIR}/.system-migrate/apt/manual-packages.txt"
+  require_command flock
+  exec 9>/run/lock/system-migrate.lock
+  flock -n 9 || die "已有系统恢复任务正在运行"
+  if [[ ${packages[0]+set} ]]; then
+    ${do_services} && require_command systemctl
+    if ${do_packages}; then
+      require_command dpkg-query
+      install_missing_services "$do_services" "${packages[@]}"
+    fi
   fi
   if ${do_files}; then
-    restore_files "${archive}"
+    restore_files "${archive}" "$selected"
+  fi
+  if ${do_services} && [[ -s "$selected" ]]; then
+    systemctl daemon-reload
+    validate_service_configs "$selected" "$validated"
   fi
   if ${do_crontabs}; then
-    restore_crontabs "${TEMP_DIR}/.system-migrate/crontabs"
+    restore_crontabs "${meta_dir}/crontabs"
   fi
-  if ${do_services}; then
-    restore_services "${TEMP_DIR}/.system-migrate/systemd/enabled-services.txt"
+  if ${do_services} && [[ -s "$selected" ]]; then
+    restore_services "$validated" "${meta_dir}/systemd" "$do_files"
   fi
 
   log "恢复完成。建议检查网络、用户 UID/GID、数据库一致性及服务日志后再切换流量。"
-  log "脚本只恢复 enable 状态，不会自动启动全部服务；确认配置后请手动启动。"
 }
 
 main() {
