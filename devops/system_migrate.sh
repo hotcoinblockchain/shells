@@ -2,6 +2,7 @@
 # Debian/Ubuntu 系统备份与迁移脚本
 # 备份：/root、/home、/usr/local、常见服务目录与配置、APT/服务/crontab 元数据
 # 恢复：安装手动安装的 APT 包、还原文件与 crontab、恢复 systemd enable 状态
+# 默认备份存在的 /etc/firewalld 永久配置目录，随文件恢复还原，由管理员检查后应用。
 
 set -Eeuo pipefail
 IFS=$'\n\t'
@@ -60,6 +61,9 @@ inspect 只读取备份包，显示来源机器、时间、系统版本和内容
 默认文件范围：
   /root /home /usr/local /opt /srv /var/www，以及 /etc 下的 APT、SSH、
   systemd、cron、sudo、网络、防火墙、Web、数据库、容器等常见配置。
+  /etc/firewalld 存在时默认备份整个永久配置目录，无需额外选项或运行服务。
+  该目录随常规文件恢复还原。--skip-files 跳过文件恢复，--dry-run 仅预览。
+  恢复后请人工检查并应用 firewalld 配置。
 
 --include-service-data 还会尝试包含：
   /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/docker
@@ -254,7 +258,7 @@ backup_main() {
     /etc/rsyslog.conf /etc/rsyslog.d
     /etc/hosts /etc/hostname /etc/fstab /etc/crypttab /etc/resolv.conf /etc/exports
     /etc/netplan /etc/NetworkManager/system-connections
-    /etc/ufw /etc/fail2ban
+    /etc/ufw /etc/firewalld /etc/fail2ban
     /etc/nginx /etc/apache2 /etc/php /etc/haproxy /etc/keepalived
     /etc/mysql /etc/postgresql /etc/redis /etc/redis.conf /etc/mongod.conf
     /etc/docker /etc/containerd /etc/rabbitmq
