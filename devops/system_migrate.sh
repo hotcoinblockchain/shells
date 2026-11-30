@@ -50,6 +50,7 @@ usage() {
 恢复选项：
   -a, --archive FILE         要恢复的备份包
       --skip-packages        不通过 apt 安装原机器的手动安装包
+                             默认跳过目标 APT 找不到或没有安装候选的包，并列出清单
       --skip-files           不恢复文件
       --skip-crontabs        不恢复用户 crontab
       --skip-services        不恢复 systemd enable 状态
@@ -392,26 +393,101 @@ inspect_main() {
   printf '用户 crontab: %s\n' "$(find "${TEMP_DIR}/.system-migrate/crontabs" -type f 2>/dev/null | wc -l | tr -d ' ')"
 }
 
+install_apt_batch() {
+  local skipped_file="$1"
+  shift
+  local -a packages=("$@") remaining=() missing=()
+  local diagnostics rc line name package unavailable
+
+  while ((${#packages[@]})); do
+    # Let APT resolve aliases and virtual packages before deciding what to skip.
+    if diagnostics="$(LC_ALL=C apt-get -s install --no-install-recommends "${packages[@]}" 2>&1)"; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+      return
+    else
+      rc=$?
+    fi
+
+    missing=()
+    while IFS= read -r line; do
+      case "$line" in
+        'E: Unable to locate package '*) name="${line#E: Unable to locate package }" ;;
+        "E: Package '"*"' has no installation candidate")
+          name="${line#E: Package \'}"
+          name="${name%\' has no installation candidate}"
+          ;;
+        E:*)
+          printf '%s\n' "$diagnostics" >&2
+          return "$rc"
+          ;;
+        *) continue ;;
+      esac
+
+      # Only skip packages explicitly requested in this batch.
+      unavailable=false
+      for package in "${packages[@]}"; do
+        if [[ "$package" == "$name" ]]; then
+          unavailable=true
+          break
+        fi
+      done
+      if ! ${unavailable}; then
+        printf '%s\n' "$diagnostics" >&2
+        return "$rc"
+      fi
+      missing+=("$name")
+    done <<< "$diagnostics"
+
+    if ((${#missing[@]} == 0)); then
+      printf '%s\n' "$diagnostics" >&2
+      return "$rc"
+    fi
+
+    remaining=()
+    for package in "${packages[@]}"; do
+      unavailable=false
+      for name in "${missing[@]}"; do
+        if [[ "$package" == "$name" ]]; then
+          unavailable=true
+          break
+        fi
+      done
+      if ${unavailable}; then
+        warn "目标 APT 无可安装版本，跳过：${package}"
+        printf '%s\n' "$package" >>"$skipped_file"
+      else
+        remaining+=("$package")
+      fi
+    done
+    [[ ${remaining[0]+set} ]] || return 0
+    packages=("${remaining[@]}")
+  done
+}
+
 install_apt_packages() {
   local package_file="$1"
   [[ -s "${package_file}" ]] || { warn "没有可恢复的 APT 包清单"; return 0; }
   command -v apt-get >/dev/null 2>&1 || { warn "目标系统没有 apt-get，跳过软件安装"; return 0; }
 
   log "更新 APT 索引"
-  DEBIAN_FRONTEND=noninteractive apt-get update
+  DEBIAN_FRONTEND=noninteractive apt-get -o APT::Update::Error-Mode=any update
 
   local -a batch=()
-  local package
+  local package skipped_file="${TEMP_DIR}/apt-skipped-packages.txt"
   while IFS= read -r package || [[ -n "${package}" ]]; do
     [[ "${package}" =~ ^[a-zA-Z0-9][a-zA-Z0-9+.:~-]*$ ]] || continue
     batch+=("${package}")
     if ((${#batch[@]} >= 100)); then
-      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${batch[@]}"
+      install_apt_batch "$skipped_file" "${batch[@]}"
       batch=()
     fi
   done <"${package_file}"
   if ((${#batch[@]})); then
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${batch[@]}"
+    install_apt_batch "$skipped_file" "${batch[@]}"
+  fi
+  if [[ -s "$skipped_file" ]]; then
+    warn "以下 APT 包在目标系统无可安装版本，已跳过："
+    LC_ALL=C sort -u "$skipped_file" >&2
   fi
 }
 
