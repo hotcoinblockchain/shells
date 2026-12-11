@@ -1,0 +1,7 @@
+# Gitleaks-only ignores. Redaction and built-in scanning still apply.
+# No default ignores. Use line: for one complete original source line,
+# regex: for full-line Python regexes, or path: for relative wildcard paths.
+# Unprefixed entries retain the legacy exact-line meaning.
+# line:assertEquals("example", result);
+# path:src/main/resources/mybatis/mappers/*.xml
+# regex:assertEquals\(\s*"example"\s*,\s*result\s*\);

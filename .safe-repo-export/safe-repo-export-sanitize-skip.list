@@ -1,0 +1,6 @@
+# path: skips redaction and both scans for matching files.
+# line: and regex: skip key-based redaction on matching original lines only.
+# Unprefixed entries retain the legacy path meaning.
+# Include/exclude filters still apply. Review unchanged mapper contents before sharing.
+path:src/main/resources/mybatis/**/*.xml
+path:src/main/resources/mybatis/*.xml

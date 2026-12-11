@@ -1,0 +1,64 @@
+# Literal hosts that may remain unchanged in documentation/build metadata.
+# Business RPC/API hosts are intentionally not allowlisted.
+# Local development hosts (HTTP(S) URLs may include ports)
+localhost
+127.0.0.1
+0.0.0.0
+::1
+
+# Public and example hosts
+example.invalid
+github.com
+raw.githubusercontent.com
+maven.aliyun.com
+maven.apache.org
+repo.maven.apache.org
+jitpack.io
+repo1.maven.org
+maven.org
+maven.repository.redhat.com
+redhat.com
+spring.io
+www.w3.org
+xmlns.jcp.org
+schemas.xmlsoap.org
+mvnrepository.com
+learnmeabitcoin.com
+google.aip.dev
+
+# Public package repository service hosts
+central.sonatype.com
+repository.apache.org
+repo.spring.io
+plugins.gradle.org
+plugins-artifacts.gradle.org
+services.gradle.org
+downloads.gradle.org
+pypi.org
+files.pythonhosted.org
+registry.npmjs.org
+registry.yarnpkg.com
+registry.npmmirror.com
+api.nuget.org
+index.crates.io
+static.crates.io
+proxy.golang.org
+sum.golang.org
+repo.packagist.org
+
+# Public documentation service hosts
+developer.apple.com
+www.apache.org
+docs.github.com
+docs.python.org
+packaging.python.org
+pip.pypa.io
+docs.npmjs.com
+doc.rust-lang.org
+www.rfc-editor.org
+mybatis.org
+
+cloudfoundry.standalone.app
+
+# Blockchain
+wax.greymass.com
