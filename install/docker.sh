@@ -7,13 +7,24 @@ readonly DOCKER_CONFIG_FILE="${DOCKER_CONFIG_FILE:-/etc/docker/daemon.json}"
 readonly DOCKER_COMPOSE_BIN="${DOCKER_COMPOSE_BIN:-/usr/local/bin/docker-compose}"
 readonly COMPOSE_RELEASE_BASE="${COMPOSE_RELEASE_BASE:-https://github.com/docker/compose/releases}"
 readonly LOCK_FILE="${LOCK_FILE:-/run/lock/hotcoin-docker-manager.lock}"
+readonly OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
+readonly ALINUX_DOCKER_REPO_URL="${ALINUX_DOCKER_REPO_URL:-https://mirrors.aliyun.com/docker-ce/linux/centos/docker-ce.repo}"
+readonly ALINUX_DOCKER_REPO_FILE="${ALINUX_DOCKER_REPO_FILE:-/etc/yum.repos.d/docker-ce.repo}"
 CONFIG_CHANGED=false
+DOCKER_INSTALLED_NOW=false
+OS_ID=""
+OS_VERSION_ID=""
+OS_FAMILY=""
 COMPOSE_WORK_DIR=""
 COMPOSE_TARGET_TMP=""
 COMPOSE_ROLLBACK=""
 COMPOSE_HAD_TARGET=false
 COMPOSE_TARGET_REPLACED=false
 COMPOSE_COMMITTED=false
+REPO_ROLLBACK=""
+REPO_HAD_FILE=false
+REPO_CHANGED=false
+REPO_COMMITTED=false
 
 log() {
     printf '[docker.sh] %s\n' "$*"
@@ -26,7 +37,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Docker 安装、配置和数据迁移工具（仅支持 Debian/Ubuntu）
+Docker 安装、配置和数据迁移工具（支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3）
 
 用法：
   docker.sh install [DATA_DIR]    安装 Docker；可选迁移数据到 DATA_DIR
@@ -56,9 +67,20 @@ Docker 安装、配置和数据迁移工具（仅支持 Debian/Ubuntu）
 EOF
 }
 
-cleanup_compose_transaction() {
+cleanup_transaction() {
     local rc=$?
 
+    if (( rc != 0 )) && [[ ${REPO_CHANGED} == true && ${REPO_COMMITTED} != true ]]; then
+        log "Docker CE 仓库配置失败，正在恢复原配置"
+        if [[ ${REPO_HAD_FILE} == true && -f ${REPO_ROLLBACK} ]]; then
+            mv -f -- "${REPO_ROLLBACK}" "${ALINUX_DOCKER_REPO_FILE}" || true
+        else
+            rm -f -- "${ALINUX_DOCKER_REPO_FILE}" || true
+        fi
+    fi
+    if [[ -n ${REPO_ROLLBACK} && -f ${REPO_ROLLBACK} ]]; then
+        rm -f -- "${REPO_ROLLBACK}" || true
+    fi
     if (( rc != 0 )) && [[ ${COMPOSE_TARGET_REPLACED} == true && ${COMPOSE_COMMITTED} != true ]]; then
         log "Compose 安装失败，正在恢复原 ${DOCKER_COMPOSE_BIN}"
         if [[ ${COMPOSE_HAD_TARGET} == true && \
@@ -77,7 +99,7 @@ cleanup_compose_transaction() {
     fi
 }
 
-trap cleanup_compose_transaction EXIT
+trap cleanup_transaction EXIT
 
 require_root() {
     [[ ${EUID} -eq 0 ]] || die "请使用 root 运行，例如：sudo $0 $*"
@@ -96,13 +118,127 @@ prepare_mutation() {
 }
 
 require_supported_os() {
-    [[ -r /etc/os-release ]] || die "无法识别操作系统"
+    local detected_id
+    local detected_version
+    local major_version
+
+    [[ -r ${OS_RELEASE_FILE} ]] || die "无法识别操作系统：${OS_RELEASE_FILE} 不可读"
     # shellcheck disable=SC1091
-    . /etc/os-release
-    case "${ID:-}" in
-        ubuntu|debian) ;;
-        *) die "当前仅支持 Debian/Ubuntu，检测到：${ID:-unknown}" ;;
+    . "${OS_RELEASE_FILE}"
+    detected_id=${ID:-}
+    detected_version=${VERSION_ID:-}
+    OS_ID=${detected_id}
+    OS_VERSION_ID=${detected_version}
+
+    case "${OS_ID}" in
+        ubuntu|debian)
+            command -v apt-get >/dev/null 2>&1 || die "${OS_ID} 系统缺少 apt-get"
+            OS_FAMILY=apt
+            ;;
+        alinux)
+            major_version=${OS_VERSION_ID%%.*}
+            case "${major_version}" in
+                2)
+                    command -v yum >/dev/null 2>&1 || die "Alibaba Cloud Linux 2 缺少 yum"
+                    OS_FAMILY=alinux2
+                    ;;
+                3)
+                    command -v dnf >/dev/null 2>&1 || die "Alibaba Cloud Linux 3 缺少 dnf"
+                    OS_FAMILY=alinux3
+                    ;;
+                4)
+                    die "Alibaba Cloud Linux 4 官方优先提供 Moby，本脚本暂不自动替换为 Docker CE"
+                    ;;
+                *) die "不支持的 Alibaba Cloud Linux 版本：${OS_VERSION_ID:-unknown}" ;;
+            esac
+            ;;
+        *) die "当前支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3；检测到：${OS_ID:-unknown} ${OS_VERSION_ID}" ;;
     esac
+}
+
+package_is_installed() {
+    local package=$1
+
+    case "${OS_FAMILY}" in
+        apt)
+            dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'
+            ;;
+        alinux2|alinux3)
+            rpm -q "${package}" >/dev/null 2>&1
+            ;;
+        *) die "内部错误：未知包管理器 ${OS_FAMILY}" ;;
+    esac
+}
+
+install_packages() {
+    case "${OS_FAMILY}" in
+        apt)
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y "$@"
+            ;;
+        alinux2)
+            yum install -y "$@"
+            ;;
+        alinux3)
+            dnf install -y "$@"
+            ;;
+        *) die "内部错误：未知包管理器 ${OS_FAMILY}" ;;
+    esac
+}
+
+remove_packages() {
+    case "${OS_FAMILY}" in
+        apt) apt-get remove -y "$@" ;;
+        alinux2) yum remove -y "$@" ;;
+        alinux3) dnf remove -y "$@" ;;
+        *) die "内部错误：未知包管理器 ${OS_FAMILY}" ;;
+    esac
+}
+
+ensure_alinux_docker_repo() {
+    local repo_dir
+    local temp_repo
+
+    case "${OS_FAMILY}" in
+        alinux2)
+            yum install -y yum-plugin-releasever-adapter --disablerepo='*' --enablerepo=plus
+            ;;
+        alinux3)
+            dnf install -y dnf-plugin-releasever-adapter --repo alinux3-plus
+            ;;
+        *) die "内部错误：非 Alibaba Cloud Linux 调用了 RPM 仓库配置" ;;
+    esac
+
+    repo_dir=$(dirname "${ALINUX_DOCKER_REPO_FILE}")
+    install -d -o root -g root -m 0755 "${repo_dir}"
+    [[ ! -L ${ALINUX_DOCKER_REPO_FILE} ]] || die "拒绝覆盖符号链接仓库文件：${ALINUX_DOCKER_REPO_FILE}"
+    temp_repo=$(mktemp "${repo_dir}/.docker-ce.repo.tmp.XXXXXX")
+    if ! curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+        "${ALINUX_DOCKER_REPO_URL}" -o "${temp_repo}"; then
+        rm -f -- "${temp_repo}"
+        die "下载 Docker CE 仓库配置失败"
+    fi
+    if ! grep -qx '\[docker-ce-stable\]' "${temp_repo}" || \
+       ! grep -q '^gpgcheck=1$' "${temp_repo}" || \
+       ! grep -q 'docker-ce/linux/centos' "${temp_repo}"; then
+        rm -f -- "${temp_repo}"
+        die "下载的 Docker CE 仓库配置校验失败"
+    fi
+    chmod 0644 "${temp_repo}"
+    if [[ -f ${ALINUX_DOCKER_REPO_FILE} ]] && cmp -s "${ALINUX_DOCKER_REPO_FILE}" "${temp_repo}"; then
+        rm -f -- "${temp_repo}"
+        log "Docker CE 仓库配置已符合要求"
+    else
+        if [[ -f ${ALINUX_DOCKER_REPO_FILE} ]]; then
+            REPO_HAD_FILE=true
+            REPO_ROLLBACK=$(mktemp "${repo_dir}/.docker-ce.repo.rollback.XXXXXX")
+            cp -a -- "${ALINUX_DOCKER_REPO_FILE}" "${REPO_ROLLBACK}"
+        fi
+        REPO_CHANGED=true
+        mv -f -- "${temp_repo}" "${ALINUX_DOCKER_REPO_FILE}"
+        log "已原子更新 Docker CE 仓库：${ALINUX_DOCKER_REPO_FILE}"
+    fi
 }
 
 normalize_compose_arch() {
@@ -161,9 +297,7 @@ install_docker_compose() {
     require_supported_os
     if ! command -v curl >/dev/null 2>&1; then
         log "安装下载 Docker Compose 所需的 curl 和 CA 证书..."
-        export DEBIAN_FRONTEND=noninteractive
-        apt-get update
-        apt-get install -y ca-certificates curl
+        install_packages ca-certificates curl
     fi
     command -v sha256sum >/dev/null 2>&1 || die "缺少 sha256sum，请安装 coreutils"
 
@@ -235,6 +369,9 @@ validate_data_dir() {
 
 install_docker() {
     local package
+    local arch
+    local codename
+    local docker_existed=false
     local -a conflicting_packages=()
     local -a required_packages=(
         docker-ce
@@ -246,9 +383,10 @@ install_docker() {
     local installation_complete=true
 
     require_supported_os
+    command -v docker >/dev/null 2>&1 && docker_existed=true
 
     for package in "${required_packages[@]}"; do
-        if ! dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then
+        if ! package_is_installed "${package}"; then
             installation_complete=false
             break
         fi
@@ -258,36 +396,61 @@ install_docker() {
         return
     fi
 
-    log "安装 Docker Engine 和 Compose 插件..."
-    export DEBIAN_FRONTEND=noninteractive
-    apt-get update
-    apt-get install -y ca-certificates curl
+    log "在 ${OS_ID} ${OS_VERSION_ID} 上安装 Docker Engine 和 Compose 插件..."
+    case "${OS_FAMILY}" in
+        apt)
+            install_packages ca-certificates curl
+            for package in docker.io docker-compose docker-compose-v2 docker-doc \
+                podman-docker containerd runc; do
+                if package_is_installed "${package}"; then
+                    conflicting_packages+=("${package}")
+                fi
+            done
+            if (( ${#conflicting_packages[@]} > 0 )); then
+                log "移除与 Docker CE 冲突的软件包：${conflicting_packages[*]}"
+                remove_packages "${conflicting_packages[@]}"
+            fi
 
-    for package in docker.io docker-compose docker-compose-v2 docker-doc \
-        podman-docker containerd runc; do
-        if dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'; then
-            conflicting_packages+=("${package}")
-        fi
+            install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 10 --max-time 60 \
+                "https://download.docker.com/linux/${OS_ID}/gpg" \
+                -o /etc/apt/keyrings/docker.asc
+            chmod a+r /etc/apt/keyrings/docker.asc
+
+            arch=$(dpkg --print-architecture)
+            codename=${VERSION_CODENAME:-}
+            [[ -n ${codename} ]] || die "无法获取系统版本代号 VERSION_CODENAME"
+            printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
+                "${arch}" "${OS_ID}" "${codename}" > /etc/apt/sources.list.d/docker.list
+            install_packages "${required_packages[@]}"
+            ;;
+        alinux2|alinux3)
+            install_packages ca-certificates curl
+            for package in docker docker-client docker-client-latest docker-common \
+                docker-latest docker-latest-logrotate docker-logrotate docker-engine \
+                podman-docker; do
+                if package_is_installed "${package}"; then
+                    conflicting_packages+=("${package}")
+                fi
+            done
+            if (( ${#conflicting_packages[@]} > 0 )); then
+                log "移除与 Docker CE 冲突的软件包：${conflicting_packages[*]}"
+                remove_packages "${conflicting_packages[@]}"
+            fi
+            ensure_alinux_docker_repo
+            install_packages "${required_packages[@]}"
+            ;;
+        *) die "内部错误：未知安装平台 ${OS_FAMILY}" ;;
+    esac
+
+    for package in "${required_packages[@]}"; do
+        package_is_installed "${package}" || die "Docker 包安装后校验失败：${package}"
     done
-    if (( ${#conflicting_packages[@]} > 0 )); then
-        log "移除与 Docker CE 冲突的软件包：${conflicting_packages[*]}"
-        apt-get remove -y "${conflicting_packages[@]}"
+    command -v docker >/dev/null 2>&1 || die "Docker CLI 安装后不可用"
+    REPO_COMMITTED=true
+    if [[ ${docker_existed} == false ]]; then
+        DOCKER_INSTALLED_NOW=true
     fi
-
-    install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL "https://download.docker.com/linux/${ID}/gpg" \
-        -o /etc/apt/keyrings/docker.asc
-    chmod a+r /etc/apt/keyrings/docker.asc
-
-    local arch codename
-    arch=$(dpkg --print-architecture)
-    codename=${VERSION_CODENAME:-}
-    [[ -n ${codename} ]] || die "无法获取系统版本代号 VERSION_CODENAME"
-    printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
-        "${arch}" "${ID}" "${codename}" > /etc/apt/sources.list.d/docker.list
-
-    apt-get update
-    apt-get install -y "${required_packages[@]}"
     log "Docker 安装完成：$(docker --version)"
 }
 
@@ -432,8 +595,8 @@ migrate_data() {
     command -v docker >/dev/null 2>&1 || die "Docker 未安装，请先运行 install"
     command -v rsync >/dev/null 2>&1 || {
         log "安装迁移所需的 rsync..."
-        apt-get update
-        apt-get install -y rsync
+        require_supported_os
+        install_packages rsync
     }
 
     source_dir=$(current_docker_root)
@@ -446,7 +609,16 @@ migrate_data() {
         apply_or_start_docker
         return
     fi
-    [[ -d ${source_dir} ]] || die "源数据目录不存在：${source_dir}"
+    if [[ ! -d ${source_dir} ]]; then
+        if [[ ${DOCKER_INSTALLED_NOW} != true ]]; then
+            die "源数据目录不存在：${source_dir}"
+        fi
+        log "全新安装尚无 Docker 数据，直接初始化目标目录 ${target_dir}"
+        install -d -m 0711 "${target_dir}"
+        write_daemon_config "${target_dir}"
+        start_docker || die "Docker 无法使用目标目录启动，请检查 journalctl -u docker"
+        return
+    fi
     [[ ${target_dir}/ != "${source_dir}/"* ]] || die "目标目录不能位于源目录内部"
     if [[ -d ${target_dir} && -n $(find "${target_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
         die "目标目录不是空目录：${target_dir}"

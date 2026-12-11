@@ -88,6 +88,7 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 source ~/.bashrc
 
 # Docker
+# 支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- setup /coins/docker
 ```
 

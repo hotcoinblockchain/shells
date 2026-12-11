@@ -89,6 +89,9 @@ source ~/.bashrc
 
 ## docker
 
+支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3。Alibaba Cloud Linux 会自动配置
+Docker CE 的 CentOS 兼容仓库和对应的 releasever 适配插件。
+
 ```shell
 # 默认仅显示 usage
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | bash
