@@ -89,8 +89,9 @@ source ~/.bashrc
 
 ## docker
 
-支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3。Alibaba Cloud Linux 会自动配置
-Docker CE 的 CentOS 兼容仓库和对应的 releasever 适配插件。
+支持 Debian、Ubuntu 和 Alibaba Cloud Linux 2/3/4 RPM 版。2/3 使用 Docker CE 兼容仓库。
+4 默认通过 DNF 安装系统仓库的 Moby 和 Compose 插件，提供 `docker` 和 `docker compose` 命令。
+已有 Docker CE 或旧版系统 Docker 的主机会沿用原引擎。使用 `setup /data/docker` 设置 Docker 数据目录，或使用 `compose` 单独安装最新版 `/usr/local/bin/docker-compose`。
 
 ```shell
 # 默认仅显示 usage

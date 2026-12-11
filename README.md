@@ -88,7 +88,7 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 source ~/.bashrc
 
 # docker
-# Supports Debian, Ubuntu, and Alibaba Cloud Linux 2/3
+# Supports Debian, Ubuntu, and Alibaba Cloud Linux 2/3/4 (RPM); new Alinux 4 hosts use Moby
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- setup /coins/docker
 ```
 

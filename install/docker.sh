@@ -11,7 +11,6 @@ readonly OS_RELEASE_FILE="${OS_RELEASE_FILE:-/etc/os-release}"
 readonly ALINUX_DOCKER_REPO_URL="${ALINUX_DOCKER_REPO_URL:-https://mirrors.aliyun.com/docker-ce/linux/centos/docker-ce.repo}"
 readonly ALINUX_DOCKER_REPO_FILE="${ALINUX_DOCKER_REPO_FILE:-/etc/yum.repos.d/docker-ce.repo}"
 CONFIG_CHANGED=false
-DOCKER_INSTALLED_NOW=false
 OS_ID=""
 OS_VERSION_ID=""
 OS_FAMILY=""
@@ -37,7 +36,7 @@ die() {
 
 usage() {
     cat <<'EOF'
-Docker 安装、配置和数据迁移工具（支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3）
+Docker 安装、配置和数据迁移工具（支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3/4 RPM 版）
 
 用法：
   docker.sh install [DATA_DIR]    安装 Docker；可选迁移数据到 DATA_DIR
@@ -62,6 +61,7 @@ Docker 安装、配置和数据迁移工具（支持 Debian、Ubuntu、Alibaba C
 说明：
   - 不传参数时只显示本帮助，不执行任何修改。
   - install/setup 会同时把最新版 docker-compose 安装到 /usr/local/bin。
+  - Alibaba Cloud Linux 4 RPM 版默认使用系统仓库的 Moby，已有 Docker CE 时沿用 CE。
   - VERSION 可写成 5.1.4 或 v5.1.4；省略时从 Docker Compose 官方最新发布解析。
   - migrate/setup 要求目标目录为空；迁移成功后不会删除原数据。
 EOF
@@ -142,17 +142,14 @@ require_supported_os() {
                     command -v yum >/dev/null 2>&1 || die "Alibaba Cloud Linux 2 缺少 yum"
                     OS_FAMILY=alinux2
                     ;;
-                3)
-                    command -v dnf >/dev/null 2>&1 || die "Alibaba Cloud Linux 3 缺少 dnf"
-                    OS_FAMILY=alinux3
-                    ;;
-                4)
-                    die "Alibaba Cloud Linux 4 官方优先提供 Moby，本脚本暂不自动替换为 Docker CE"
+                3|4)
+                    command -v dnf >/dev/null 2>&1 || die "Alibaba Cloud Linux ${major_version} 需要支持 DNF 的 RPM 版"
+                    OS_FAMILY="alinux${major_version}"
                     ;;
                 *) die "不支持的 Alibaba Cloud Linux 版本：${OS_VERSION_ID:-unknown}" ;;
             esac
             ;;
-        *) die "当前支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3；检测到：${OS_ID:-unknown} ${OS_VERSION_ID}" ;;
+        *) die "当前支持 Debian、Ubuntu、Alibaba Cloud Linux 2/3/4 RPM 版；检测到：${OS_ID:-unknown} ${OS_VERSION_ID}" ;;
     esac
 }
 
@@ -163,7 +160,7 @@ package_is_installed() {
         apt)
             dpkg-query -W -f='${db:Status-Abbrev}' "${package}" 2>/dev/null | grep -q '^ii'
             ;;
-        alinux2|alinux3)
+        alinux2|alinux3|alinux4)
             rpm -q "${package}" >/dev/null 2>&1
             ;;
         *) die "内部错误：未知包管理器 ${OS_FAMILY}" ;;
@@ -180,7 +177,7 @@ install_packages() {
         alinux2)
             yum install -y "$@"
             ;;
-        alinux3)
+        alinux3|alinux4)
             dnf install -y "$@"
             ;;
         *) die "内部错误：未知包管理器 ${OS_FAMILY}" ;;
@@ -371,7 +368,6 @@ install_docker() {
     local package
     local arch
     local codename
-    local docker_existed=false
     local -a conflicting_packages=()
     local -a required_packages=(
         docker-ce
@@ -383,7 +379,15 @@ install_docker() {
     local installation_complete=true
 
     require_supported_os
-    command -v docker >/dev/null 2>&1 && docker_existed=true
+
+    if [[ ${OS_FAMILY} == alinux4 ]] && ! package_is_installed docker-ce && ! package_is_installed docker-ce-cli; then
+        # Older Alinux 4 images packaged the native daemon as "docker".
+        if package_is_installed docker; then
+            required_packages=(docker docker-compose-plugin)
+        else
+            required_packages=(moby docker-compose-plugin)
+        fi
+    fi
 
     for package in "${required_packages[@]}"; do
         if ! package_is_installed "${package}"; then
@@ -424,6 +428,14 @@ install_docker() {
                 "${arch}" "${OS_ID}" "${codename}" > /etc/apt/sources.list.d/docker.list
             install_packages "${required_packages[@]}"
             ;;
+        alinux4)
+            if [[ ${required_packages[0]} == docker-ce ]]; then
+                # A CE host already has an administrator-selected repository.
+                install_packages "${required_packages[@]}"
+            else
+                dnf --disablerepo='docker-ce-*' install -y "${required_packages[@]}"
+            fi
+            ;;
         alinux2|alinux3)
             install_packages ca-certificates curl
             for package in docker docker-client docker-client-latest docker-common \
@@ -448,9 +460,6 @@ install_docker() {
     done
     command -v docker >/dev/null 2>&1 || die "Docker CLI 安装后不可用"
     REPO_COMMITTED=true
-    if [[ ${docker_existed} == false ]]; then
-        DOCKER_INSTALLED_NOW=true
-    fi
     log "Docker 安装完成：$(docker --version)"
 }
 
@@ -587,10 +596,14 @@ PY
 
 migrate_data() {
     local target_dir=$1
+    local allow_initialization=${2:-false}
     local source_dir
     local config_backup
     local had_config=false
 
+    validate_data_dir "${target_dir}"
+    [[ ! -L ${target_dir%/} ]] || die "目标目录不能是符号链接：${target_dir}"
+    target_dir=$(realpath -m -- "${target_dir}")
     validate_data_dir "${target_dir}"
     command -v docker >/dev/null 2>&1 || die "Docker 未安装，请先运行 install"
     command -v rsync >/dev/null 2>&1 || {
@@ -600,8 +613,9 @@ migrate_data() {
     }
 
     source_dir=$(current_docker_root)
-    source_dir=${source_dir%/}
-    target_dir=${target_dir%/}
+    [[ ${source_dir} == /* ]] || die "无法确定 Docker 源数据目录"
+    source_dir=$(realpath -m -- "${source_dir}")
+    [[ ${source_dir} != / ]] || die "拒绝将根目录用作 Docker 源数据目录"
 
     if [[ ${source_dir} == "${target_dir}" ]]; then
         log "Docker 已使用目标目录，无需迁移"
@@ -609,8 +623,15 @@ migrate_data() {
         apply_or_start_docker
         return
     fi
+    [[ ${target_dir}/ != "${source_dir}/"* ]] || die "目标目录不能位于源目录内部"
+    if [[ -d ${target_dir} && -n $(find "${target_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        die "目标目录不是空目录：${target_dir}"
+    fi
     if [[ ! -d ${source_dir} ]]; then
-        if [[ ${DOCKER_INSTALLED_NOW} != true ]]; then
+        # RPM installation and Compose download can finish in separate runs.
+        # Initialize only an unconfigured engine with a missing default root.
+        if [[ ${allow_initialization} != true || ${source_dir} != "${DEFAULT_DOCKER_ROOT}" ||
+              -e ${source_dir} || -L ${DEFAULT_DOCKER_ROOT} || -e ${DOCKER_CONFIG_FILE} || -L ${DOCKER_CONFIG_FILE} ]]; then
             die "源数据目录不存在：${source_dir}"
         fi
         log "全新安装尚无 Docker 数据，直接初始化目标目录 ${target_dir}"
@@ -618,10 +639,6 @@ migrate_data() {
         write_daemon_config "${target_dir}"
         start_docker || die "Docker 无法使用目标目录启动，请检查 journalctl -u docker"
         return
-    fi
-    [[ ${target_dir}/ != "${source_dir}/"* ]] || die "目标目录不能位于源目录内部"
-    if [[ -d ${target_dir} && -n $(find "${target_dir}" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
-        die "目标目录不是空目录：${target_dir}"
     fi
 
     install -d -m 0711 "${target_dir}"
@@ -678,7 +695,7 @@ main() {
             install_docker
             install_docker_compose
             if [[ -n ${2:-} ]]; then
-                migrate_data "$2"
+                migrate_data "$2" true
             else
                 write_daemon_config
                 apply_or_start_docker
@@ -716,7 +733,7 @@ main() {
             prepare_mutation "$@"
             install_docker
             install_docker_compose
-            migrate_data "$2"
+            migrate_data "$2" true
             ;;
         status)
             [[ $# -eq 1 ]] || die "status 不接受额外参数"
