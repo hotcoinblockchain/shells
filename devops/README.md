@@ -6,19 +6,26 @@
 
 ## 跨发行版恢复系统配置
 
-`system_migrate.sh` 1.2.0 支持读取旧版 Ubuntu 的 dpkg 清单和新版 RPM 清单。把新版脚本和备份包放到目标机，先查看当前脚本版本和恢复计划。
+`system_migrate.sh` 1.3.0 支持读取旧版 Ubuntu 的 dpkg 清单和新版 RPM 清单。把新版脚本和备份包放到目标机，先查看当前脚本版本和恢复计划。
 
 ```bash
 ./system_migrate.sh --version
 sudo ./system_migrate.sh restore -a dot.tar.gz --dry-run
 ```
 
-恢复计划会分别显示备份脚本版本和当前执行版本。以 Ubuntu 20.04 迁移到 Alibaba Cloud Linux 4 为例，源机清单应为 `deb`，目标系统为 `rpm`，安装工具优先使用 `dnf`，其次使用 `yum`。已有软件包不会重装，脚本只使用已配置的软件源。确认主机、服务和覆盖范围后执行恢复。
+恢复计划会分别显示备份脚本版本和当前执行版本。以 Ubuntu 20.04 迁移到 Alibaba Cloud Linux 4 为例，源机清单应为 `deb`，目标系统为 `rpm`，安装工具优先使用 `dnf`，其次使用 `yum`。已有软件包不会重装，优先使用已配置的软件源。确认主机、服务和覆盖范围后执行恢复。
 
 ```bash
 sudo ./system_migrate.sh restore -a dot.tar.gz
 ```
 
+- 源机清单含 `fail2ban`、`fail2ban-server` 或新版备份的本地安装标记时，优先使用目标包管理器。安装失败后从 [main 分支下载独立脚本](https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/fail2ban.sh)，校验 SHA-256 后执行 `bash -s -- --install-only`。更新安装脚本时同步更新迁移脚本的 `F2B_INSTALLER_SHA`，校验不匹配时该项失败，不执行下载内容。需要 curl。
+- Fail2Ban 按源机恢复运行及自启状态，在线兜底启动后检查 sshd jail。不会复制源机自定义 jail、封禁数据库或防火墙规则到 Fail2Ban。原生安装使用目标发行版默认配置，请另行检查 `fail2ban-client status sshd`。`--skip-packages` 和 `--dry-run` 不触发下载。
+- 仅当 APT、DNF 或 YUM 明确找不到 Tinyproxy 时，自动安装编译依赖，下载固定的 [Tinyproxy 官方源码](https://github.com/tinyproxy/tinyproxy/commit/92ce265514ac38479c48fd397598a96cca127420)，校验 SHA-256 后以非 root 用户编译。需要能访问 `codeload.github.com`。仓库或签名错误会报告失败。使用 `--skip-packages` 跳过安装。
+- 源码版使用 `/usr/local/sbin/tinyproxy` 和 `tinyproxy.service`，再次备份时会记录源码安装标记。恢复备份里的监听、认证和访问控制。源码安装时仅在本机和待恢复文件均无配置时生成允许全部 IPv4 来源的 8888 端口配置，请提前设置防火墙和安全组。
+- 恢复 Tinyproxy 服务时自动应用与 `install/tinyproxy.sh` 相同的加固。通过 systemd 指定非 root 的 `tinyproxy` 用户和组，使用专用公网 DNS（223.5.5.5 和 223.6.6.6），通过 nftables 的 `inet tinyproxy_egress` 表按 UID 限制访问内网、本机及云元数据地址。允许响应入站客户端。依赖内网 DNS 或私网上游的代理配置将无法使用。
+- 按源机状态重启或停止服务，运行时核对进程 UID。缺少运行状态清单时沿用目标机原运行状态。`--skip-services` 跳过加固。`--skip-packages` 下仍检查已有服务，缺少 nft 时单项失败，不安装依赖。
+- 发生加固或服务恢复失败时，单独回滚 Tinyproxy 的配置、systemd 覆盖文件、专用 DNS、出站规则和服务状态，继续其他项。旧服务可能未加固，请检查回滚汇总和快照目录中的 `tinyproxy-guard/`。保留包管理器已安装的软件和依赖。未启动服务时仅检查配置可读性和端口，完整语法由启动时验证。
 - Debian 系列的 `cron.service` 与 RPM 系列的 `crond.service` 双向映射，对应软件包为 `cron` 和 `cronie`。
 - 跨系列恢复只转换缺失的 Nginx 默认工作用户。请核对站点、模块、证书和文件权限，脚本不会自动启用 `sites-available` 中的站点。
 - 跨系列恢复保留目标机已有 firewalld 状态。先核对网卡、zone 和 SSH 管理端口，再决定是否启用或重载服务。

@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
 # Debian/Ubuntu、Alibaba Cloud Linux 与 RHEL 系列系统备份与迁移脚本
 # 备份：root 的 .ssh、fstab、Nginx/Tinyproxy/firewalld 配置、crontab 和迁移元数据
-# 恢复：安装源机已安装的四项服务、还原并检查配置、恢复服务启用和运行状态
+# 恢复：安装源机已安装的迁移服务、还原并检查配置、恢复服务启用和运行状态
 
 set -Eeuo pipefail
+export PATH="$PATH:/usr/local/bin"
 IFS=$'\n\t'
 umask 077
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.2.0"
+readonly SCRIPT_VERSION="1.3.0"
 readonly APT_SERVICE_POLICY="/usr/sbin/policy-rc.d"
 
 TEMP_DIR=""
@@ -35,6 +36,8 @@ remove_service_policy() {
 
 cleanup() {
   [[ "$BASH_SUBSHELL" -eq 0 ]] || return 0
+  if $GUARD_PENDING; then rollback_service tinyproxy || warn "Tinyproxy 加固回滚未完成"; fi
+  if $TP_PENDING; then tp_rollback || warn "Tinyproxy 回滚未完成"; fi
   remove_service_policy
   if [[ -n "$NGINX_TEMP" ]]; then
     rm -f -- "$NGINX_TEMP"
@@ -78,7 +81,7 @@ usage() {
 
 恢复选项：
   -a, --archive FILE         要恢复的备份包
-      --skip-packages        不安装源机已安装的 nginx、tinyproxy、cron、firewalld
+      --skip-packages        不安装源机已安装的 nginx、tinyproxy、cron、firewalld、fail2ban
                              按目标系统选用 apt-get、dnf 或 yum，仓库缺包时跳过并汇总
       --skip-files           跳过普通文件恢复，不影响显式指定的 --restore-fstab
       --restore-fstab        仅合并目标机存在且无冲突的 UUID 数据盘，不执行挂载
@@ -86,7 +89,7 @@ usage() {
       --allow-cross-host ITEM  跨机单独放行 fstab 或下方数据目录名，可重复
                                fstab 还需 --restore-fstab，不能放行防火墙状态
       --skip-crontabs        不恢复用户 crontab
-      --skip-services        不按备份校正选定服务的启用和运行状态
+      --skip-services        跳过服务状态恢复及 Tinyproxy 安全加固
       --dry-run              只显示恢复计划，不做任何更改
   -y, --yes                  不询问确认（适合自动化）
 
@@ -105,7 +108,7 @@ inspect 只读取备份包，显示来源机器、时间、系统版本和内容
   /root/.ssh /etc/fstab /etc/crontab
   /etc/fstab 默认只备份。合并时保留目标配置，跳过系统目录、swap 和非 UUID 项。
   /etc/nginx/nginx.conf /etc/nginx/sites-available/default /etc/nginx/conf.d
-  /etc/tinyproxy /etc/firewalld（存在时备份整个配置目录）
+  /etc/tinyproxy /etc/tinyproxy.conf /etc/firewalld（存在时备份整个配置目录）
   用户 crontab 仍通过 crontab 命令导出并保存到备份元数据。
   其他文件或目录可用 --include 添加，例如 --include /home/alice/.ssh。
   恢复按源机安装记录选服务，校验配置后按源机记录启用和运行服务。
@@ -392,6 +395,8 @@ collect_metadata() {
     fi
   } >"${meta_dir}/manifest"
 
+  if [[ -x /usr/local/bin/fail2ban-server && -x /usr/local/bin/fail2ban-client ]]; then touch "$meta_dir/fail2ban-source"; fi
+  if tp_source_present; then touch "$meta_dir/tinyproxy-source"; fi
   if [[ "$TARGET_FAMILY" == rpm ]] && command -v rpm >/dev/null; then
     mkdir -p "$meta_dir/rpm"
     rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' >"$meta_dir/rpm/packages.tsv"
@@ -503,7 +508,7 @@ backup_main() {
   local -a default_paths=(
     /root/.ssh /etc/fstab /etc/crontab
     /etc/nginx/nginx.conf /etc/nginx/sites-available/default /etc/nginx/conf.d
-    /etc/tinyproxy /etc/firewalld
+    /etc/tinyproxy /etc/tinyproxy.conf /etc/firewalld
   )
   local path
   for path in "${default_paths[@]}" "${extra_includes[@]}"; do
@@ -638,14 +643,16 @@ inspect_main() {
 }
 
 list_migratable_packages() {
-  local inventory family
+  local inventory family proxy=0 f2b=0
+  if [[ -f "$1/fail2ban-source" ]]; then f2b=1; fi
+  if [[ -f "$1/tinyproxy-source" ]]; then proxy=1; fi
   family="$(source_family "$1")"
   case "$family" in
     deb) inventory="$1/apt/dpkg-packages.tsv" ;;
     rpm) inventory="$1/rpm/packages.tsv" ;;
-    *) warn "备份缺少 dpkg 或 RPM 安装清单，无法选择源机服务包"; return 0 ;;
+    *) if (( proxy )); then echo tinyproxy; fi; if (( f2b )); then echo fail2ban; fi; warn "备份缺少 dpkg 或 RPM 安装清单，无法选择源机服务包"; return 0 ;;
   esac
-  awk -F '\t' -v family="$family" '
+  awk -F '\t' -v family="$family" -v proxy="$proxy" -v f2b="$f2b" '
     family=="rpm" || $4 ~ /^.i[[:space:]]*$/ {
       if (family=="rpm" && $1=="cronie") $1="cron"
       sub(/:[^:]+$/, "", $1)
@@ -653,7 +660,9 @@ list_migratable_packages() {
       installed[$1] = 1
     }
     END {
-      n = split("nginx tinyproxy cron firewalld", wanted, " ")
+      if (proxy) installed["tinyproxy"]=1
+      if (f2b || installed["fail2ban-server"]) installed["fail2ban"]=1
+      n = split("nginx tinyproxy cron firewalld fail2ban", wanted, " ")
       for (i = 1; i <= n; i++) if (installed[wanted[i]]) print wanted[i]
     }
   ' "$inventory"
@@ -669,6 +678,380 @@ FAILED_CONFIGS=""
 FAILED_INSTALLS=""
 
 readonly TARGET_ROOT="/"
+
+# BEGIN shared Tinyproxy installer (keep both entry points standalone)
+# Upstream 1.11.3 plus post-release fixes. Pin both the commit and its bytes.
+readonly TP_REV=92ce265514ac38479c48fd397598a96cca127420
+readonly TP_SHA256=0e3b5585b1659db0f7791be12efa08a64585a7037778e12782086a512d4945b6
+TP_BINARY="${TARGET_ROOT%/}/usr/local/sbin/tinyproxy"
+TP_UNIT="${TARGET_ROOT%/}/etc/systemd/system/tinyproxy.service"
+TP_CONFIG=""
+TP_BUILD=""
+TP_STAGE=""
+TP_PENDING=false
+TP_NEW_USER=false
+TP_NEW_GROUP=false
+TP_NEW_BINARY=false
+TP_NEW_UNIT=false
+TP_NEW_CONFIG=false
+TP_NEW_DIR=false
+
+tp_source_present() {
+  [[ -x "$TP_BINARY" && -f "$TP_UNIT" ]] && grep -Fq "ExecStart=$TP_BINARY " "$TP_UNIT"
+}
+
+tp_select_config() {
+  local dir="${TARGET_ROOT%/}/etc"
+  TP_CONFIG="$dir/tinyproxy/tinyproxy.conf"
+  if [[ ! -f "$TP_CONFIG" && -f "$dir/tinyproxy.conf" ]]; then
+    TP_CONFIG="$dir/tinyproxy.conf"
+  fi
+}
+
+tp_missing() {
+  local file="$1"
+  if grep -Eiq 'failed to download|failed to fetch|failed to synchronize|cannot find a valid baseurl|cannot download|ignoring repositories:|GPG check FAILED|unmet dependencies|could not resolve|signature verification failed|error: transaction' "$file"; then
+    return 1
+  fi
+  grep -Fxq -e 'No match for argument: tinyproxy' -e 'No match for argument: tinyproxy.' \
+    -e 'Error: Unable to find a match: tinyproxy' -e 'No package tinyproxy available.' \
+    -e 'E: Unable to locate package tinyproxy' -e "E: Package 'tinyproxy' has no installation candidate" "$file"
+}
+
+tp_native_installed() {
+  if [[ "$1" == apt-get ]]; then
+    [[ "$(dpkg-query -W -f='${db:Status-Status}' tinyproxy 2>/dev/null)" == installed ]]
+  else
+    rpm -q tinyproxy >/dev/null 2>&1
+  fi
+}
+
+# Only an explicit missing package returns 3. Never treat a transaction
+# exit status as evidence that the package is absent.
+tp_try_package() {
+  local pm="$1" output="$2" rc=0
+  local LC_ALL=C DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+  export LC_ALL DEBIAN_FRONTEND NEEDRESTART_SUSPEND
+  if [[ "$pm" == apt-get ]]; then
+    if apt-get -s install --no-install-recommends tinyproxy >"$output" 2>&1; then
+      apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-confold tinyproxy >"$output" 2>&1 || rc=$?
+    else
+      rc=$?
+    fi
+  else
+    "$pm" -y install tinyproxy >"$output" 2>&1 || rc=$?
+  fi
+  if tp_native_installed "$pm"; then
+    if (( rc == 0 )); then return 0; fi
+  elif tp_missing "$output"; then
+    return 3
+  fi
+  cat "$output" >&2
+  return 1
+}
+
+tp_validate() {
+  awk '
+    tolower($1)=="port" {
+      if ($2 !~ /^[0-9]+$/ || $2 < 1 || $2 > 65535 || (NF>2 && $3 !~ /^#/)) bad=1
+      found=1
+    }
+    END {exit (bad || !found)}
+  ' "$1" || { warn "Tinyproxy 配置不可读或 Port 无效"; return 1; }
+}
+
+tp_build_deps() {
+  local pm="$1" cmd
+  local -a deps=(gcc make automake autoconf)
+  if [[ "$pm" == apt-get ]]; then
+    deps+=(libc6-dev)
+  else
+    deps+=(glibc-devel)
+  fi
+  for cmd in curl tar gzip; do
+    command -v "$cmd" >/dev/null || deps+=("$cmd")
+  done
+  if [[ "$pm" == apt-get ]]; then
+    DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends "${deps[@]}"
+  else
+    "$pm" -y install "${deps[@]}"
+  fi
+}
+
+tp_compile() {
+  local archive="$TP_BUILD/source.tar.gz" src="$TP_BUILD/src"
+  curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+    --retry 3 --connect-timeout 15 --max-time 180 -o "$archive" \
+    "https://codeload.github.com/tinyproxy/tinyproxy/tar.gz/$TP_REV" || return
+  printf '%s  %s\n' "$TP_SHA256" "$archive" | sha256sum -c - || return
+  mkdir -m 700 "$src" || return
+  tar --no-same-owner -xzf "$archive" --strip-components=1 -C "$src" || return
+  # Compile without root privileges and never run make install on the host.
+  chown -R nobody "$src" || return
+  chmod 0711 "$TP_BUILD" || return
+  runuser -u nobody -- sh -ec '
+    cd "$1"
+    umask 022
+    export HOME="$PWD" TMPDIR="$PWD"
+    sh autogen.sh --prefix=/usr/local --sysconfdir=/etc --localstatedir=/var --disable-manpage-support
+    make -C src -j2
+    ./src/tinyproxy -v
+  ' sh "$src" || return
+  [[ -f "$src/src/tinyproxy" && ! -L "$src/src/tinyproxy" && -x "$src/src/tinyproxy" ]]
+}
+
+tp_clean_build() {
+  if [[ -n "$TP_STAGE" ]]; then
+    rm -f -- "$TP_STAGE" || return
+    TP_STAGE=""
+  fi
+  if [[ -n "$TP_BUILD" && "$TP_BUILD" == */tinyproxy-build.???????? ]]; then
+    rm -rf -- "$TP_BUILD" || return
+    TP_BUILD=""
+  fi
+}
+
+# Link a complete file into place only if the destination is still absent.
+tp_publish() {
+  local src="$1" dest="$2" mode="$3"
+  TP_STAGE="$(mktemp "${dest}.XXXXXXXX")" || return
+  install -m "$mode" "$src" "$TP_STAGE" || return
+  ln -T -- "$TP_STAGE" "$dest" || return
+  printf -v "$4" true
+  rm -f -- "$TP_STAGE" || return
+  TP_STAGE=""
+}
+
+tp_rollback() {
+  local rc=0
+  tp_clean_build || rc=1
+  if $TP_NEW_UNIT; then
+    if systemctl is-active --quiet tinyproxy.service; then
+      # Keep the account and unit intact if the daemon cannot be stopped.
+      systemctl stop tinyproxy.service || { warn "无法停止 Tinyproxy，保留运行所需文件和账号"; return 1; }
+    fi
+    if systemctl is-enabled --quiet tinyproxy.service; then
+      systemctl disable tinyproxy.service || rc=1
+    fi
+    rm -f -- "$TP_UNIT" || rc=1
+    systemctl daemon-reload || rc=1
+  fi
+  if $TP_NEW_BINARY; then rm -f -- "$TP_BINARY" || rc=1; fi
+  if $TP_NEW_CONFIG; then rm -f -- "$TP_CONFIG" || rc=1; fi
+  if $TP_NEW_DIR && [[ -d "${TP_CONFIG%/*}" ]]; then
+    rmdir -- "${TP_CONFIG%/*}" || rc=1
+  fi
+  if $TP_NEW_USER; then userdel tinyproxy || rc=1; fi
+  if $TP_NEW_GROUP && getent group tinyproxy >/dev/null; then groupdel tinyproxy || rc=1; fi
+  TP_PENDING=false
+  return "$rc"
+}
+
+tp_install_source() {
+  local pm="$1" shell
+  if command -v tinyproxy >/dev/null || [[ -e "$TP_BINARY" || -L "$TP_BINARY" || -e "$TP_UNIT" || -L "$TP_UNIT" ]] ||
+      systemctl cat tinyproxy.service >/dev/null 2>&1; then
+    warn "已有 Tinyproxy 程序或服务单元，拒绝覆盖"
+    return 1
+  fi
+  [[ -n "$TP_CONFIG" && ! -L "$TP_CONFIG" && ! -L "${TP_CONFIG%/*}" ]] || return 1
+  TP_PENDING=true
+  log "仓库缺少 Tinyproxy，使用官方提交 $TP_REV"
+  tp_build_deps "$pm" || return
+  TP_BUILD="$(mktemp -d "${TARGET_ROOT%/}/var/tmp/tinyproxy-build.XXXXXXXX")" || return
+  tp_compile || { warn "Tinyproxy 源码下载、校验或编译失败"; return 1; }
+  if ! getent group tinyproxy >/dev/null; then
+    groupadd --system tinyproxy || return
+    TP_NEW_GROUP=true
+  fi
+  if ! id -u tinyproxy >/dev/null 2>&1; then
+    shell="$(command -v nologin || printf /sbin/nologin)"
+    useradd --system --no-create-home --home-dir /nonexistent --gid tinyproxy --shell "$shell" tinyproxy || return
+    TP_NEW_USER=true
+  fi
+  (umask 022; mkdir -p -- "${TP_BINARY%/*}" "${TP_UNIT%/*}") || return
+  if [[ ! -d "${TP_CONFIG%/*}" ]]; then
+    mkdir -m 0755 -- "${TP_CONFIG%/*}" || return
+    TP_NEW_DIR=true
+  fi
+  if [[ ! -e "$TP_CONFIG" && "${TP_INCOMING:-false}" != true ]]; then
+    cat >"$TP_BUILD/default.conf" <<'CONF' || return
+User tinyproxy
+Group tinyproxy
+Port 8888
+Listen 0.0.0.0
+Allow 0.0.0.0/0
+Timeout 600
+CONF
+    tp_publish "$TP_BUILD/default.conf" "$TP_CONFIG" 0644 TP_NEW_CONFIG || return
+    warn "新配置允许全部 IPv4 来源，请通过防火墙和安全组限制 8888 端口"
+  fi
+  cat >"$TP_BUILD/tinyproxy.service" <<UNIT || return
+[Unit]
+Description=Tinyproxy (source $TP_REV)
+After=network.target
+
+[Service]
+Type=simple
+User=tinyproxy
+Group=tinyproxy
+RuntimeDirectory=tinyproxy
+LogsDirectory=tinyproxy
+ExecStart=$TP_BINARY -d -c $TP_CONFIG
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  tp_publish "$TP_BUILD/src/src/tinyproxy" "$TP_BINARY" 0755 TP_NEW_BINARY || return
+  tp_publish "$TP_BUILD/tinyproxy.service" "$TP_UNIT" 0644 TP_NEW_UNIT || return
+  if [[ -e "${TARGET_ROOT%/}/sys/fs/selinux/enforce" ]]; then
+    restorecon "$TP_BINARY" "$TP_UNIT" || return
+    if $TP_NEW_CONFIG; then restorecon "$TP_CONFIG" || return; fi
+  fi
+  systemctl daemon-reload || return
+  tp_clean_build
+}
+# END shared Tinyproxy installer
+TP_INCOMING=false
+TP_RESULT=""
+WORK=""
+
+# BEGIN shared Tinyproxy guard
+GUARD_DIR="$TP_UNIT.d"
+GUARD_FILES=(90-public-only.conf public-only.nft public-only.resolv)
+GUARD_PENDING=false
+GUARD_NEW_DIR=false
+RESTARTED=false
+CHANGED=false
+NFT=""
+
+ensure_nft() {
+  if ! command -v nft >/dev/null; then
+    if [[ "$1" == none ]]; then warn "缺少 nft，当前不允许或无法安装 nftables"; return 1; fi
+    if [[ "$1" == apt-get ]]; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables || return
+    else
+      "$1" -y install nftables || return
+    fi
+  fi
+  NFT="$(command -v nft)" || return
+  [[ "$NFT" == /* ]] || { warn "未找到 nft 可执行文件"; return 1; }
+}
+
+# This chain sees locally generated packets after output DNAT. Exempt only
+# replies, never all established connections or an entire DNS port.
+write_guard() {
+  cat >"$WORK/public-only.nft" <<EOF || return
+add table inet tinyproxy_egress
+delete table inet tinyproxy_egress
+table inet tinyproxy_egress {
+  chain public_only {
+    ct direction reply return
+    fib daddr type local reject
+    ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.88.99.0/24, 192.168.0.0/16, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } reject
+    ip6 daddr != 2000::/3 reject
+    ip6 daddr { 2001::/23, 2001:db8::/32, 2002::/16, 3fff::/20 } reject
+  }
+  chain output {
+    type filter hook output priority 10; policy accept;
+    meta skuid $1 jump public_only
+  }
+}
+EOF
+  cat >"$WORK/public-only.resolv" <<'EOF' || return
+nameserver 223.5.5.5
+nameserver 223.6.6.6
+EOF
+  cat >"$WORK/90-public-only.conf" <<EOF || return
+[Unit]
+After=nftables.service firewalld.service
+
+[Service]
+User=tinyproxy
+Group=tinyproxy
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RuntimeDirectory=tinyproxy
+LogsDirectory=tinyproxy
+BindReadOnlyPaths=$GUARD_DIR/public-only.resolv:/etc/resolv.conf
+ExecStartPre=+$NFT -f $GUARD_DIR/public-only.nft
+EOF
+}
+
+apply_guard() {
+  local uid file tables
+  uid="$(id -u tinyproxy)" || return
+  [[ "$uid" =~ ^[1-9][0-9]*$ ]] && getent group tinyproxy | awk -F: '$3 > 0 {valid=1} END {exit !valid}' ||
+    { warn "需要非 root 的 tinyproxy 用户和组"; return 1; }
+  [[ ! -L "$GUARD_DIR" ]] || return 1
+  write_guard "$uid" || return
+  "$NFT" -c -f "$WORK/public-only.nft" || return
+  tables="$("$NFT" list tables)" || return
+  if grep -Fxq 'table inet tinyproxy_egress' <<<"$tables"; then
+    [[ -f "$GUARD_DIR/public-only.nft" ]] || { warn "存在非本脚本管理的同名 nft 表"; return 1; }
+    "$NFT" list table inet tinyproxy_egress >"$WORK/old.nft" || return
+  else
+    CHANGED=true
+  fi
+  mkdir "$WORK/previous" || return
+  for file in "${GUARD_FILES[@]}"; do
+    [[ ! -L "$GUARD_DIR/$file" ]] || return 1
+    if [[ -e "$GUARD_DIR/$file" ]]; then
+      cp -a "$GUARD_DIR/$file" "$WORK/previous/" || return
+    fi
+  done
+  GUARD_PENDING=true
+  if [[ ! -d "$GUARD_DIR" ]]; then
+    mkdir -m 0755 "$GUARD_DIR" || return
+    GUARD_NEW_DIR=true
+  fi
+  for file in "${GUARD_FILES[@]}"; do
+    if ! cmp -s "$WORK/$file" "$GUARD_DIR/$file"; then
+      CHANGED=true
+      install -m 0644 "$WORK/$file" "$GUARD_DIR/$file" || return
+    fi
+  done
+  "$NFT" -f "$WORK/public-only.nft" || return
+  "$NFT" list table inet tinyproxy_egress >/dev/null || return
+  systemctl daemon-reload || return
+  [[ "$(systemctl show -p User --value tinyproxy.service)" == tinyproxy ]] ||
+    { warn "systemd 用户设置被其他配置覆盖"; return 1; }
+}
+
+restore_guard() {
+  local file rc=0
+  if $RESTARTED; then systemctl stop tinyproxy.service || rc=1; fi
+  for file in "${GUARD_FILES[@]}"; do
+    if [[ -f "$WORK/previous/$file" ]]; then
+      cp -a "$WORK/previous/$file" "$GUARD_DIR/$file" || rc=1
+    else
+      rm -f -- "$GUARD_DIR/$file" || rc=1
+    fi
+  done
+  if $GUARD_NEW_DIR; then rmdir "$GUARD_DIR" || rc=1; fi
+  {
+    echo 'add table inet tinyproxy_egress'
+    echo 'delete table inet tinyproxy_egress'
+    if [[ -s "$WORK/old.nft" ]]; then cat "$WORK/old.nft"; fi
+  } >"$WORK/undo.nft" || return 1
+  "$NFT" -f "$WORK/undo.nft" || rc=1
+  systemctl daemon-reload || rc=1
+  return "$rc"
+}
+
+running_as_proxy() {
+  local pid uid
+  pid="$(systemctl show -p MainPID --value tinyproxy.service)" || return
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  uid="$(id -u tinyproxy)" || return
+  awk -v uid="$uid" '$1=="Uid:" && $2==uid && $3==uid && $4==uid && $5==uid {ok=1}
+    END {exit !ok}' "${TARGET_ROOT%/}/proc/$pid/status"
+}
+# END shared Tinyproxy guard
+
 SNAPSHOT_DIR=""
 ROLLBACK_OK=0
 ROLLBACK_FAILED=0
@@ -763,6 +1146,18 @@ rollback_files() {
     fi
     FILE_STATUS[i]=rolled
   done
+  if [[ "$group" == tinyproxy ]] && $TP_PENDING; then
+    if tp_rollback; then
+      rollback_result 成功 "Tinyproxy 源码安装" "清理本次新增文件和账号，保留编译依赖"
+    else
+      rollback_result 失败 "Tinyproxy 源码安装" "请检查服务、账号及安装目录"
+    fi
+    if [[ -n "$TP_RESULT" ]]; then
+      RESTORE_RESULTS[TP_RESULT]="[已尝试回滚] Tinyproxy 源码安装 — 见回滚结果"
+      RESTORE_OK=$((RESTORE_OK - 1))
+      TP_RESULT=""
+    fi
+  fi
 }
 
 prepare_files() {
@@ -787,6 +1182,13 @@ prepare_files() {
     record_result 失败 "文件" "无法读取归档目录"
     FAILED_CONFIGS=" nginx cron tinyproxy firewalld "
     return 0
+  fi
+  if grep -Eq '^(\./)?etc/tinyproxy/tinyproxy\.conf$' "$contents"; then
+    TP_CONFIG="${TARGET_ROOT%/}/etc/tinyproxy/tinyproxy.conf"
+    TP_INCOMING=true
+  elif grep -Eq '^(\./)?etc/tinyproxy\.conf$' "$contents"; then
+    TP_CONFIG="${TARGET_ROOT%/}/etc/tinyproxy.conf"
+    TP_INCOMING=true
   fi
   if [[ ! -s "$roots" ]]; then
     record_result 跳过 "文件" "没有普通文件"
@@ -815,7 +1217,7 @@ prepare_files() {
     base="$SNAPSHOT_DIR/file-$i"
     case "$path" in
       etc/nginx|etc/nginx/*) group=nginx ;;
-      etc/tinyproxy|etc/tinyproxy/*) group=tinyproxy ;;
+      etc/tinyproxy.conf|etc/tinyproxy|etc/tinyproxy/*) group=tinyproxy ;;
       etc/firewalld|etc/firewalld/*) group=firewalld; FIREWALL_FILES=true ;;
       etc/crontab|etc/cron.*) group=cron ;;
       *) group="file-$i" ;;
@@ -933,9 +1335,22 @@ rollback_unit() {
 rollback_service() {
   local package="$1" unit before="$ROLLBACK_FAILED"
   unit="$(service_unit "$package" "$TARGET_FAMILY")"
+  if [[ "$package" == tinyproxy ]] && $GUARD_PENDING; then
+    GUARD_PENDING=false
+    if restore_guard; then
+      rollback_result 成功 "Tinyproxy 安全加固" "已恢复原 systemd 配置、DNS 和 nftables 表"
+    else
+      rollback_result 失败 "Tinyproxy 安全加固" "检查 ${WORK}、服务和 nftables 表"
+    fi
+  fi
+  if [[ "$package" == tinyproxy ]] && $TP_PENDING; then
+    rollback_files "$package"
+    return
+  fi
   rollback_files "$package"
+  if [[ "$package" == tinyproxy ]]; then tp_select_config; fi
   if [[ "$before" != "$ROLLBACK_FAILED" ]]; then
-    rollback_result 失败 "$unit" "文件回滚不完整，未重新加载服务"
+    rollback_result 失败 "$unit" "回滚不完整，未重新加载服务"
   elif rollback_unit "$unit"; then
     rollback_result 成功 "$unit" "已恢复原运行及自启状态"
   else
@@ -979,7 +1394,7 @@ run_item() {
   else
     rc=$?
     cat "$errors" >&2
-    detail="$(awk 'NF {print substr($0,1,200); exit}' "$errors")"
+    detail="$(awk 'NF && !/^\[INFO\]/ {print substr($0,1,200); exit}' "$errors")"
     record_result 失败 "$item" "${action}失败（退出码 ${rc}）${detail:+，$detail}"
     return 1
   fi
@@ -1033,6 +1448,27 @@ install_rpm_package() {
   return 1
 }
 
+# Pin the remote installer to the reviewed copy shipped with this revision.
+F2B_FALLBACK=false
+readonly F2B_INSTALLER_SHA="508bfd58b4bf57d7e6e89a7e3c71b810a6cc24a25a18ffecee5b661402eb9bf7"
+install_migration_fail2ban() {
+  local script="$TEMP_DIR/fail2ban-installer.sh"
+  if [[ $TARGET_FAMILY == deb ]]; then
+    if DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y fail2ban &&
+        package_is_installed fail2ban; then return 0; fi
+  elif "$TARGET_PM" -y install fail2ban && package_is_installed fail2ban; then
+    return 0
+  fi
+  warn "Fail2Ban 原生安装失败，下载独立安装脚本"
+  curl -q -fsSL --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 120 \
+    https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/fail2ban.sh -o "$script" || return
+  printf '%s  %s\n' "$F2B_INSTALLER_SHA" "$script" | sha256sum -c - || return
+  bash -n "$script" || return
+  bash -s -- --install-only < "$script" || return
+  command -v fail2ban-client >/dev/null && systemctl cat fail2ban.service >/dev/null || return 1
+  F2B_FALLBACK=true
+}
+
 install_missing_services() {
   local reconcile="$1" package name unit state diagnostics rc i query
   local -a disable_args missing=()
@@ -1047,6 +1483,11 @@ install_missing_services() {
     name="$(target_package "$package")"
     if [[ "$FAILED_CONFIGS" == *" $package "* ]]; then
       record_result 跳过 "软件包 $name" "目标配置备份不完整"
+    elif [[ "$package" == fail2ban ]] && command -v fail2ban-client >/dev/null &&
+        command -v fail2ban-server >/dev/null && systemctl cat fail2ban.service >/dev/null 2>&1; then
+      record_result 跳过 "软件包 fail2ban" "目标机已有 Fail2Ban 服务"
+    elif [[ "$package" == tinyproxy ]] && tp_source_present; then
+      record_result 跳过 "软件包 $name" "目标机已安装源码版"
     elif ! command -v "$query" >/dev/null; then
       record_result 失败 "软件包 $name" "目标机缺少 $query"
     elif package_is_installed "$name"; then
@@ -1072,7 +1513,8 @@ install_missing_services() {
     if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then
       if systemctl cat firewalld.service >/dev/null 2>&1; then keep_firewall=true; fi
     fi
-    if [[ "$TARGET_FAMILY" == deb ]]; then
+    rc=0
+    if [[ "$TARGET_FAMILY" == deb && "$name" != tinyproxy && "$name" != fail2ban ]]; then
       if diagnostics="$(trap - ERR; LC_ALL=C apt-get -s install --no-install-recommends "$name" 2>&1)"; then
         :
       else
@@ -1093,14 +1535,30 @@ install_missing_services() {
         FILE_STATUS[i]=pending
       fi
     done
-    rc=0
-    if [[ "$TARGET_FAMILY" == rpm ]]; then
+    if [[ "$name" == fail2ban ]]; then
+      run_item "软件包 fail2ban" "原生安装或在线兜底" install_migration_fail2ban || rc=$?
+    elif [[ "$name" == tinyproxy ]]; then
+      tp_try_package "$TARGET_PM" "$TEMP_DIR/tinyproxy.log" || rc=$?
+      case "$rc" in
+        0) record_result 成功 "软件包 tinyproxy" "$TARGET_PM 安装完成" ;;
+        3) ;;  # Missing package, build below.
+        *) record_result 失败 "软件包 tinyproxy" "$TARGET_PM 安装失败，$(tail -n 1 "$TEMP_DIR/tinyproxy.log")" ;;
+      esac
+    elif [[ "$TARGET_FAMILY" == rpm ]]; then
       install_rpm_package "$name" || rc=$?
     else
       DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 run_item "软件包 $name" "安装" \
         apt-get install -y --no-install-recommends "$name" || rc=$?
     fi
-    if (( rc == 3 )); then continue; fi
+    if (( rc == 3 )); then
+      [[ "$name" == tinyproxy ]] || continue
+      if run_item "Tinyproxy 源码安装" "校验并编译" tp_install_source "$TARGET_PM"; then
+        TP_RESULT=$((${#RESTORE_RESULTS[@]} - 1))
+        rc=0
+      else
+        rc=1
+      fi
+    fi
     if (( rc != 0 )); then
       FAILED_INSTALLS+=" $package "
       rollback_files "$package"
@@ -1482,20 +1940,12 @@ validate_cron_config() {
 
 validate_service_config() {
   case "$1" in
+    fail2ban) fail2ban-client -t ;;
     nginx) nginx -t ;;
     firewalld) firewall-offline-cmd --check-config ;;
     cron|crond) validate_cron_config ;;
     tinyproxy)
-      if ! awk '
-        tolower($1) == "port" {
-          if (NF != 2 || $2 !~ /^[0-9]+$/ || $2 < 1 || $2 > 65535) bad = 1
-          found = 1
-        }
-        END { exit (bad || !found) }
-      ' "${TARGET_ROOT%/}/etc/tinyproxy/tinyproxy.conf"; then
-        warn "Tinyproxy 配置不可读或 Port 无效"
-        return 1
-      fi
+      tp_validate "$TP_CONFIG" || return
       warn "Tinyproxy 已检查配置文件和 Port，完整语法由守护进程启动时校验"
       ;;
   esac
@@ -1504,12 +1954,27 @@ validate_service_config() {
 restore_running_state() {
   local unit="$1" running="$2" reload="$3" source_unit="$4" rc
   if grep -Fxq -- "$source_unit" "$running"; then
-    if $reload && systemctl is-active --quiet "$unit"; then
+    if [[ "$unit" == tinyproxy.service ]]; then
+      # A reload cannot apply a new systemd user or a mount namespace.
+      RESTARTED=true
+      systemctl restart "$unit" || return
+      sleep 1 || return
+      running_as_proxy || { warn "Tinyproxy 进程 UID 校验失败"; return 1; }
+    elif $reload && systemctl is-active --quiet "$unit"; then
       systemctl reload-or-restart "$unit" || return
     else
       systemctl start "$unit" || return
     fi
     systemctl is-active --quiet "$unit" || { warn "$unit 未进入运行状态"; return 1; }
+    if [[ "$unit" == fail2ban.service ]] && $F2B_FALLBACK; then
+      local attempt
+      for attempt in {1..10}; do
+        if fail2ban-client status sshd >/dev/null 2>&1; then return 0; fi
+        sleep 1
+      done
+      warn "Fail2Ban sshd jail 未就绪"
+      return 1
+    fi
   else
     rc=$?
     [[ $rc == 1 ]] || return "$rc"
@@ -1548,8 +2013,33 @@ check_manual_firewall() {
   record_result 跳过 "firewalld.service 状态" "${HOST_MATCH}，主机、系统系列或网卡未确认一致，请核对规则后人工开启"
 }
 
+# Commit the guard only after runtime and boot state checks. The snapshot
+# survives cleanup so a failed rollback can also be inspected manually.
+restore_proxy() {
+  local running="$1" enabled="$2" pm="$3" unit=tinyproxy.service
+  WORK="$SNAPSHOT_DIR/tinyproxy-guard"
+  mkdir -m 0700 "$WORK" || return
+  ensure_nft "$pm" || return
+  apply_guard || return
+  if [[ ! -f "$running" ]]; then
+    # An old archive may omit service state. Keep the original active state.
+    running="$WORK/original-running"
+    : >"$running" || return
+    if [[ "$(head -n 1 "$SNAPSHOT_DIR/$unit.state")" == active ]]; then
+      echo "$unit" >"$running" || return
+    fi
+  fi
+  restore_running_state "$unit" "$running" true "$unit" || return
+  if [[ -f "$enabled" ]]; then
+    restore_enabled_state "$unit" "$enabled" "$unit" || return
+  fi
+  "$NFT" list table inet tinyproxy_egress >/dev/null || return
+  TP_PENDING=false
+  GUARD_PENDING=false
+}
+
 restore_services() {
-  local selected="$1" service_dir="$2" reload="$3" package unit source_unit ready=true index
+  local selected="$1" service_dir="$2" reload="$3" pm="$4" package unit source_unit ready=true index
   local running="$service_dir/running-services.txt" enabled="$service_dir/enabled-services.txt"
   if ! $FIREWALL_MANUAL || grep -Fvxq firewalld "$selected"; then
     run_item systemd "重新加载单元" systemctl daemon-reload || ready=false
@@ -1566,10 +2056,25 @@ restore_services() {
     elif [[ "$FAILED_CONFIGS" == *" $package "* ]]; then
       record_result 跳过 "$unit" "关联配置备份、解压或服务准备失败"
     elif ! systemctl cat "$unit" >/dev/null 2>&1; then
-      record_result 跳过 "$unit" "目标机没有可读取的服务单元"
+      if [[ "$package" == tinyproxy && ( "$pm" != none || "$TP_PENDING" == true ) ]]; then
+        record_result 失败 "$unit" "服务单元不可读，无法执行安全加固"
+        rollback_files tinyproxy
+      else
+        record_result 跳过 "$unit" "目标机没有可读取的服务单元"
+      fi
     elif ! run_item "$unit 配置" "校验" validate_service_config "$package"; then
       record_result 跳过 "$unit 状态" "配置校验失败"
       rollback_files "$package"
+    elif [[ "$package" == tinyproxy ]]; then
+      if [[ ! -f "$running" ]]; then
+        record_result 跳过 "$unit 源机运行状态" "缺少清单，沿用目标机原运行状态"
+      fi
+      if [[ ! -f "$enabled" ]]; then
+        record_result 跳过 "$unit 自启" "缺少源机自启清单"
+      fi
+      if ! run_item "Tinyproxy 安全加固及服务状态" "恢复" restore_proxy "$running" "$enabled" "$pm"; then
+        rollback_service tinyproxy
+      fi
     else
       if [[ ! -f "$running" ]]; then
         record_result 跳过 "$unit 运行状态" "缺少源机运行状态清单"
@@ -1643,6 +2148,15 @@ restore_main() {
   printf '当前执行脚本: %s\n源机清单: %s，目标系统: %s，安装工具: %s\n' \
     "$SCRIPT_VERSION" "$SOURCE_FAMILY" "$TARGET_FAMILY" "$TARGET_PM"
   printf '安装缺失软件: %s\n' "$do_packages"
+  if $do_packages && grep -Fxq fail2ban "$selected"; then
+    printf 'Fail2Ban 原生安装失败时将下载并校验仓库 install/fail2ban.sh，按目标机配置 SSH 防护\n'
+  fi
+  if $do_services && grep -Fxq tinyproxy "$selected"; then
+    printf 'Tinyproxy 服务加固：非 root 运行，nftables 限制公网出站，专用 DNS 223.5.5.5 和 223.6.6.6\n'
+  fi
+  if $do_packages && grep -Fxq tinyproxy "$selected"; then
+    printf 'Tinyproxy 缺包时将下载并编译官方源码，首次无配置时允许全部 IPv4 来源\n'
+  fi
   while IFS= read -r package; do
     printf '  %s -> %s (%s)\n' "$package" "$(target_package "$package")" "$(service_unit "$package" "$TARGET_FAMILY")"
   done <"$selected"
@@ -1690,6 +2204,7 @@ restore_main() {
   mkdir -p -- "$backup_parent"
   SNAPSHOT_DIR="$(mktemp -d "$backup_parent/system-migrate.XXXXXXXX")"
   log "目标机原配置备份目录 $SNAPSHOT_DIR"
+  tp_select_config
   if $do_files; then
     prepare_files "$archive"
   fi
@@ -1744,11 +2259,18 @@ restore_main() {
   fi
   if ! $do_services; then
     record_result 跳过 "服务" "--skip-services"
+    if grep -Fxq tinyproxy "$selected"; then record_result 跳过 "Tinyproxy 安全加固" "--skip-services"; fi
   elif [[ -s "$selected" ]]; then
-    restore_services "$selected" "$meta_dir/systemd" "$do_files"
+    local guard_pm=none
+    if $do_packages; then guard_pm="$TARGET_PM"; fi
+    restore_services "$selected" "$meta_dir/systemd" "$do_files" "$guard_pm"
   else
     record_result 跳过 "服务" "$no_services"
   fi
+  if $TP_PENDING && ! $do_services; then
+    run_item "Tinyproxy 配置" "校验" tp_validate "$TP_CONFIG" || rollback_files tinyproxy
+  fi
+  TP_PENDING=false
   restore_summary
 }
 

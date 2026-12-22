@@ -288,8 +288,9 @@ systemctl() { :; }
 dpkg-query() { return 99; }
 rpm() {
   [[ $1 == -qa && $2 == --qf ]] || return 1
-  printf '%s\t1.0\tx86_64\n' nginx cronie tinyproxy firewalld unrelated
+  printf '%s\t1.0\tx86_64\n' nginx cronie firewalld unrelated
 }
+tp_source_present() { return 0; }
 collect_metadata "$PWD/.system-migrate"
 tar -cf rpm.tar .system-migrate
 main inspect -a rpm.tar
@@ -311,15 +312,27 @@ main inspect -a rpm.tar
             self.assertNotIn("unrelated", result.stdout)
 
     def test_cross_distribution(self):
-        for case in ("dnf", "yum", "reverse", "failed", "skip", "plan", "cron-rollback"):
+        for case in ("dnf", "yum", "inactive", "bad-nft", "bad-undo", "bad-uid", "bad-enable", "existing-guard", "bad-build", "bad-port", "bad-start", "reverse", "failed", "skip", "plan", "cron-rollback"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 target = root / "target"
                 meta = root / ".system-migrate"
-                for directory in (target / "etc/nginx", target / "sys/fs/selinux",
+                for directory in (target / "etc/nginx", target / "var/tmp", target / "sys/fs/selinux",
                                   meta / "systemd", meta / "apt", meta / "crontabs"):
                     directory.mkdir(parents=True, exist_ok=True)
                 (target / "sys/fs/selinux/enforce").write_text("1")
+                (target / "proc/111").mkdir(parents=True)
+                uid = 0 if case == "bad-uid" else 987
+                (target / "proc/111/status").write_text(f"Uid: {uid} {uid} {uid} {uid}\n")
+                guard = target / "etc/systemd/system/tinyproxy.service.d"
+                if case == "skip":
+                    guard.parent.mkdir(parents=True)
+                if case == "existing-guard":
+                    guard.mkdir(parents=True)
+                    (guard / "public-only.nft").write_text("original")
+                    (guard / "90-public-only.conf").write_text("old unit")
+                    (root / "table").write_text("table inet tinyproxy_egress { }\n")
+                    (root / "installed-tinyproxy").touch()
                 release = 'ID="alinux"\nID_LIKE="anolis"\nVERSION_ID="4"\n'
                 (meta / "manifest").write_text("os_id=ubuntu\nos_version=20.04\nscript_version=1.1.0\n")
                 src_unit, dst_unit = "cron.service", "crond.service"
@@ -335,7 +348,7 @@ main inspect -a rpm.tar
                 (target / "etc/os-release").write_text(release)
                 for state in ("running", "enabled"):
                     (meta / f"systemd/{state}-services.txt").write_text(
-                        f"{src_unit}\nnginx.service\nfirewalld.service\n")
+                        f"{src_unit}\nnginx.service\nfirewalld.service\n" + ("" if case == "inactive" else "tinyproxy.service\n"))
                 (root / "crontab").write_text("10 * * * * root /bin/true\n")
                 (root / "nginx.conf").write_text("user www-data;\n# www-data\n")
                 (target / "etc/crontab").write_text("# local\n")
@@ -343,16 +356,45 @@ main inspect -a rpm.tar
                     t.add(meta, arcname=meta.name)
                     t.add(root / "crontab", arcname="etc/crontab")
                     if case != "reverse":
+                        config = "Port 8888\nAllow 10.0.0.0/8\nBasicAuth user pass\n"
+                        (root / "proxy").write_text("Port 0\n" if case == "bad-port" else config)
+                        (target / "etc/tinyproxy").mkdir()
+                        (target / "etc/tinyproxy/tinyproxy.conf").write_text("Port 8889\n")
+                        t.add(root / "proxy", arcname="etc/tinyproxy/tinyproxy.conf")
                         t.add(root / "nginx.conf", arcname="etc/nginx/nginx.conf")
                         t.add(root / "nginx.conf", arcname="etc/firewalld/fixture")
                 stubs = STUBS + r'''
 command() {
+  if [[ $1 == -v && $2 == tinyproxy ]]; then return 1; fi
   if [[ $1 == -v && $2 == dnf && $CASE == yum ]]; then return 1; fi
   builtin command "$@"
 }
 rpm() {
   echo "rpm $1 $2" >> calls
   [[ -f "installed-$2" || $2 == nginx ]]
+}
+tp_build_deps() { echo "deps $1" >>calls; }
+tp_compile() {
+  if [[ $CASE == bad-build ]]; then echo "make failed" >&2; return 1; fi
+  mkdir -p "$TP_BUILD/src/src"
+  echo fixture > "$TP_BUILD/src/src/tinyproxy"
+}
+getent() { echo tinyproxy:x:987:; }
+sleep() { :; }
+ensure_nft() { echo "ensure_nft $1" >>calls; NFT=mock_nft; }
+mock_nft() {
+  echo "nft $1" >> calls
+  case "$1" in
+    -c) return 0 ;;
+    list)
+      if [[ -e table ]]; then
+        if [[ $2 == tables ]]; then echo "table inet tinyproxy_egress"; else cat table; fi
+      fi ;;
+    -f)
+      if [[ $CASE == bad-nft && $2 == */public-only.nft ]]; then return 1; fi
+      if [[ $CASE == bad-undo && $2 == */undo.nft ]]; then return 1; fi
+      if grep -q '^table inet' "$2"; then sed -n '/^table inet/,$p' "$2" >table; else rm -f table; fi ;;
+  esac
 }
 mock_install() {
   echo "$1 $2 $3 $4" >> calls
@@ -372,13 +414,22 @@ crontab() {
   return 0
 }
 restorecon() { echo restorecon >> calls; }
-id() { [[ $2 != www-data ]]; }
+id() { if [[ $2 == tinyproxy ]]; then echo 987; else [[ $2 != www-data ]]; fi; }
 systemctl() {
   echo "$1 ${2:-}" >> calls
   case "$1" in
     is-enabled) echo disabled; return 1 ;;
     is-active) echo active ;;
-    cat) [[ $2 != tinyproxy.service ]] || return 1 ;;
+    cat) [[ $2 != tinyproxy.service || -f "$TP_UNIT" || -f installed-tinyproxy || $CASE == skip ]] || return 1 ;;
+    show)
+      case "$3" in
+        User) echo tinyproxy ;;
+        MainPID) echo 111 ;;
+      esac ;;
+    restart)
+      if [[ ( $CASE == bad-start || $CASE == bad-undo ) && $2 == tinyproxy.service ]]; then return 1; fi ;;
+    enable)
+      if [[ $2 == tinyproxy.service && ( $CASE == bad-enable || $CASE == existing-guard ) ]]; then return 1; fi ;;
     reload-or-restart)
       if [[ $CASE == cron-rollback && $2 == crond.service && ! -f retried ]]; then
         touch retried
@@ -401,7 +452,7 @@ systemctl() {
                     cwd=root, env=dict(os.environ, CASE=case, TMPDIR=tmp),
                     capture_output=True, text=True, timeout=20,
                 )
-                self.assertEqual(result.returncode, 2 if case in ("failed", "cron-rollback") else 0,
+                self.assertEqual(result.returncode, 2 if case.startswith("bad-") or case in ("failed", "cron-rollback", "existing-guard") else 0,
                                  result.stdout + result.stderr)
                 if case == "plan":
                     self.assertIn("cron -> cronie (crond.service)", result.stdout)
@@ -431,6 +482,8 @@ systemctl() {
                 self.assertNotIn("reload-or-restart firewalld.service", calls)
                 self.assertEqual((target / "etc/nginx/nginx.conf").read_text(), "user nginx;\n# www-data\n")
                 if case == "skip":
+                    self.assertIn("ensure_nft none", calls)
+                    self.assertIn("[成功] Tinyproxy 安全加固", result.stdout)
                     self.assertNotIn("-y install", calls)
                     self.assertNotIn("rpm -q", calls)
                 else:
@@ -438,8 +491,40 @@ systemctl() {
                     self.assertIn(f"{manager} -y install cronie", calls)
                     self.assertIn(f"{manager} -y install firewalld", calls)
                     self.assertNotIn("install nginx", calls)
-                    if case != "failed":
-                        self.assertIn("[跳过] 软件包 tinyproxy", result.stdout)
+                    self.assertFalse(list((target / "var/tmp").iterdir()))
+                    binary = target / "usr/local/sbin/tinyproxy"
+                    conf = target / "etc/tinyproxy/tinyproxy.conf"
+                    if case == "existing-guard":
+                        self.assertEqual((guard / "public-only.nft").read_text(), "original")
+                        self.assertEqual((guard / "90-public-only.conf").read_text(), "old unit")
+                        self.assertEqual((root / "table").read_text(), "table inet tinyproxy_egress { }\n")
+                        self.assertEqual(conf.read_text(), "Port 8889\n")
+                        self.assertIn("[回滚成功] tinyproxy.service", result.stdout)
+                    elif case == "failed":
+                        self.assertNotIn("deps ", calls)
+                    elif case.startswith("bad-"):
+                        self.assertFalse(guard.exists())
+                        self.assertEqual((root / "table").exists(), case == "bad-undo")
+                        if case == "bad-undo":
+                            self.assertIn("[回滚失败] Tinyproxy 安全加固", result.stdout)
+                        elif case not in ("bad-build", "bad-port"):
+                            self.assertIn("[回滚成功] Tinyproxy 安全加固", result.stdout)
+                        self.assertIn("[回滚成功] Tinyproxy 源码安装", result.stdout)
+                        self.assertFalse(binary.exists())
+                        self.assertFalse((target / "etc/systemd/system/tinyproxy.service").exists())
+                        self.assertEqual(conf.read_text(), "Port 8889\n")
+                    else:
+                        self.assertIn("[成功] Tinyproxy 源码安装", result.stdout)
+                        self.assertIn("[成功] Tinyproxy 安全加固", result.stdout)
+                        self.assertIn("meta skuid 987", (root / "table").read_text())
+                        self.assertIn("User=tinyproxy", (guard / "90-public-only.conf").read_text())
+                        if case == "inactive":
+                            self.assertNotIn("restart tinyproxy.service", calls)
+                            self.assertNotIn("enable tinyproxy.service", calls)
+                        else:
+                            self.assertLess(calls.index("nft -f"), calls.index("restart tinyproxy.service"))
+                        self.assertTrue(binary.exists())
+                        self.assertEqual(conf.read_text(), config)
 
     def test_authorized_keys(self):
         # Exercise both a normal .ssh directory and an explicit --include file.

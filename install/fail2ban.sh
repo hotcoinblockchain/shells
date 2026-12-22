@@ -9,6 +9,8 @@ HAD_CONFIG=false
 CONFIG_CHANGED=false
 OS_FAMILY=""
 PACKAGE_MANAGER=""
+ANOLIS=false
+BACKEND=systemd
 
 log() {
     printf '[fail2ban.sh] %s\n' "$*"
@@ -20,11 +22,30 @@ die() {
 }
 
 cleanup() {
+    local rc=$? cmd
+    trap - EXIT
+    if (( rc != 0 )); then
+        if $CONFIG_CHANGED; then rollback_config; fi
+        if $SOURCE_PENDING; then
+            systemctl disable --now fail2ban.service >/dev/null 2>&1 || true
+            rm -f -- "$UNIT"
+            for cmd in fail2ban-client fail2ban-server fail2ban-regex; do
+                if [[ $(readlink "/usr/local/bin/$cmd" || true) == "$PREFIX/bin/$cmd" ]]; then
+                    rm -f -- "/usr/local/bin/$cmd"
+                fi
+            done
+            rm -rf -- "$PREFIX"
+            systemctl daemon-reload || true
+        fi
+    fi
+    if [[ $WORK == /var/tmp/fail2ban.???????? ]]; then rm -rf -- "$WORK"; fi
     [[ -z ${TEMP_FILE} || ! -f ${TEMP_FILE} ]] || rm -f -- "${TEMP_FILE}"
     [[ -z ${BACKUP_FILE} || ! -f ${BACKUP_FILE} ]] || rm -f -- "${BACKUP_FILE}"
 }
 
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 require_root() {
     [[ ${EUID} -eq 0 ]] || die "请使用 root 执行"
@@ -37,12 +58,15 @@ detect_system() {
     # shellcheck source=/dev/null
     . /etc/os-release
     case " ${ID} ${ID_LIKE} " in
+        *" anolis "*|*" anolisos "*|*" alinux "*|*" aliyun "*) ANOLIS=true ;;
+    esac
+    case " ${ID} ${ID_LIKE} " in
         *" debian "*|*" ubuntu "*)
             OS_FAMILY=debian
             PACKAGE_MANAGER=apt-get
             command -v dpkg-query >/dev/null 2>&1 || die "缺少 dpkg-query 命令"
             ;;
-        *" rhel "*|*" centos "*|*" fedora "*|*" rocky "*|*" almalinux "*|*" ol "*|*" alinux "*|*" aliyun "*)
+        *" rhel "*|*" centos "*|*" fedora "*|*" rocky "*|*" almalinux "*|*" ol "*|*" anolis "*|*" anolisos "*|*" alinux "*|*" aliyun "*)
             OS_FAMILY=rhel
             if command -v dnf >/dev/null 2>&1; then
                 PACKAGE_MANAGER=dnf
@@ -60,6 +84,125 @@ detect_system() {
     log "检测到系统：${PRETTY_NAME:-${ID}} ${VERSION_ID}，使用 ${PACKAGE_MANAGER}"
 }
 
+diagnose() {
+    if [[ $OS_FAMILY == debian ]]; then
+        apt-cache policy fail2ban
+        return
+    fi
+    "$PACKAGE_MANAGER" repolist
+    "$PACKAGE_MANAGER" list --showduplicates 'fail2ban*' python3-systemd
+}
+
+readonly F2B_VERSION=1.1.1
+readonly F2B_SHA=4be0ea0488e32de260058462a44a040f0542cd26a9fb6fa6d2514f9dd8ec1609
+readonly PREFIX="/opt/fail2ban-$F2B_VERSION"
+readonly UNIT=/etc/systemd/system/fail2ban.service
+WORK=""
+SOURCE_PENDING=false
+INSTALL_ONLY=false
+ACTION=""
+PYTHON=/usr/bin/python3
+export PATH="/usr/local/sbin:/usr/local/bin:$PATH"
+
+has_journal() {
+    "$PYTHON" -c 'from systemd import journal' >/dev/null 2>&1
+}
+
+has_server() {
+    command -v fail2ban-client >/dev/null && command -v fail2ban-server >/dev/null &&
+        systemctl cat fail2ban.service >/dev/null 2>&1
+}
+
+install_source() {
+    local src bin cmd site
+    for cmd in "$PREFIX" "$UNIT" /usr/local/bin/fail2ban-{client,server,regex}; do
+        [[ ! -e $cmd && ! -L $cmd ]] || die "拒绝覆盖现有安装：$cmd"
+    done
+    if command -v fail2ban-client >/dev/null || command -v fail2ban-server >/dev/null ||
+        systemctl cat fail2ban.service >/dev/null 2>&1; then
+        die "检测到不完整的 Fail2Ban 安装，请先修复，避免混用 RPM 和源码"
+    fi
+    for cmd in curl tar gzip sha256sum python3; do
+        command -v "$cmd" >/dev/null || "$PACKAGE_MANAGER" -y install "$cmd"
+    done
+    /usr/bin/python3 -c 'import venv, sqlite3, sys; sys.exit(sys.version_info < (3, 8))' ||
+        die "源码安装需要系统 Python 3.8+、venv 和 sqlite3"
+    WORK=$(mktemp -d /var/tmp/fail2ban.XXXXXXXX)
+    log "下载并校验 Fail2Ban $F2B_VERSION"
+    curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 --proto '=https' --proto-redir '=https' \
+        "https://codeload.github.com/fail2ban/fail2ban/tar.gz/refs/tags/$F2B_VERSION" -o "$WORK/src.tgz"
+    printf '%s  %s\n' "$F2B_SHA" "$WORK/src.tgz" | sha256sum -c -
+    tar -xzf "$WORK/src.tgz" --no-same-owner -C "$WORK"
+    src="$WORK/fail2ban-$F2B_VERSION"
+    bin="$PREFIX/bin"
+    mkdir -p /opt /usr/local/bin
+    mkdir "$PREFIX"
+    SOURCE_PENDING=true
+    /usr/bin/python3 -m venv --without-pip --system-site-packages "$PREFIX"
+    PYTHON="$bin/python3"
+    site=$("$PYTHON" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+    [[ $site == "$PREFIX/"* ]] || die "虚拟环境路径异常"
+    cp -R "$src/fail2ban" "$site/"
+    for cmd in fail2ban-client fail2ban-server fail2ban-regex; do
+        sed "1s|^.*$|#!$PYTHON|" "$src/bin/$cmd" > "$bin/$cmd"
+        chmod 0755 "$bin/$cmd"
+    done
+    "$bin/fail2ban-client" -V
+    sed 's/^before = paths-debian.conf$/before = paths-fedora.conf/' "$src/config/jail.conf" > "$WORK/jail.conf"
+    mv "$WORK/jail.conf" "$src/config/jail.conf"
+    tar -C "$src/config" -cf - . | tar --skip-old-files -C /etc/fail2ban -xf -
+    sed "s|@BINDIR@|$bin|g" "$src/files/fail2ban.service.in" > "$PREFIX/fail2ban.service"
+    for cmd in fail2ban-client fail2ban-server fail2ban-regex; do
+        ln -s "$bin/$cmd" "/usr/local/bin/$cmd"
+    done
+    install -m 0644 "$PREFIX/fail2ban.service" "$UNIT"
+    if command -v restorecon >/dev/null; then restorecon -R "$PREFIX" "$UNIT" /etc/fail2ban; fi
+    systemctl daemon-reload
+    has_server || die "未能加载 Fail2Ban 服务"
+}
+
+install_anolis() {
+    local pkg
+    if ! has_server; then
+        for pkg in fail2ban fail2ban-server; do
+            if "$PACKAGE_MANAGER" -y install "$pkg" && has_server; then break; fi
+            log "$pkg 未安装成功，尝试其他安装方式"
+        done
+        has_server || install_source
+    fi
+    if [[ -x $PREFIX/bin/python3 && /usr/local/bin/fail2ban-client -ef $PREFIX/bin/fail2ban-client ]]; then
+        PYTHON="$PREFIX/bin/python3"
+    fi
+    if ! has_journal; then
+        "$PACKAGE_MANAGER" -y install python3-systemd || log "未能安装 python3-systemd"
+        if ! has_journal && [[ $PYTHON == /usr/bin/python3 ]]; then
+            "$PACKAGE_MANAGER" -y install fail2ban-systemd || log "未能安装 fail2ban-systemd"
+        fi
+    fi
+    if ! has_journal; then
+        [[ -f /var/log/secure && -r /var/log/secure ]] &&
+            systemctl is-active --quiet rsyslog.service ||
+            die "缺少 Python systemd 日志绑定，且没有可用的 rsyslog /var/log/secure"
+        BACKEND=polling
+        log "使用文件后端，请确认 SSH 日志持续写入 /var/log/secure"
+    fi
+    if systemctl is-active --quiet firewalld.service && command -v firewall-cmd >/dev/null &&
+        [[ -f /etc/fail2ban/action.d/firewallcmd-rich-rules.conf ]]; then
+        ACTION=firewallcmd-rich-rules
+    else
+        command -v nft >/dev/null || "$PACKAGE_MANAGER" -y install nftables
+        command -v nft >/dev/null || die "缺少 nft 命令"
+        if [[ -f /etc/fail2ban/action.d/nftables.conf ]]; then
+            ACTION=nftables
+        elif [[ -f /etc/fail2ban/action.d/nftables-multiport.conf ]]; then
+            ACTION=nftables-multiport
+        else
+            die "缺少 Fail2Ban nftables 动作配置"
+        fi
+    fi
+    log "日志后端 $BACKEND，封禁动作 $ACTION"
+}
+
 install_package() {
     if [[ ${OS_FAMILY} == debian ]]; then
         if dpkg-query -W -f='${db:Status-Abbrev}' fail2ban 2>/dev/null | grep -q '^ii'; then
@@ -70,6 +213,8 @@ install_package() {
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get install -y fail2ban
+    elif [[ $ANOLIS == true ]]; then
+        install_anolis
     else
         if rpm -q fail2ban fail2ban-systemd >/dev/null 2>&1; then
             log "fail2ban 及 systemd 后端已安装，跳过 RPM 安装"
@@ -100,8 +245,13 @@ maxretry = 5
 EOF
     if [[ ${OS_FAMILY} == rhel ]]; then
         # Read sshd journal entries even when rsyslog does not create /var/log/secure.
-        printf 'backend = systemd\n' >> "${TEMP_FILE}"
+        if [[ $BACKEND == polling ]]; then
+            printf 'backend = polling\nlogpath = /var/log/secure\n'
+        else
+            printf 'backend = systemd\n'
+        fi >> "${TEMP_FILE}"
     fi
+    if [[ -n $ACTION ]]; then printf 'banaction = %s\n' "$ACTION" >> "$TEMP_FILE"; fi
     chmod 0644 "${TEMP_FILE}"
 }
 
@@ -132,16 +282,13 @@ rollback_config() {
     else
         rm -f -- "${CONF_FILE}"
     fi
+    CONFIG_CHANGED=false
     log "已恢复原 fail2ban 配置"
 }
 
 apply_config() {
+    fail2ban-client -t || die "fail2ban 配置校验失败"
     if [[ ${CONFIG_CHANGED} == true ]]; then
-        if ! fail2ban-client -t; then
-            rollback_config
-            die "fail2ban 配置校验失败，已经回滚"
-        fi
-
         if ! systemctl restart fail2ban.service; then
             rollback_config
             systemctl restart fail2ban.service || true
@@ -152,24 +299,49 @@ apply_config() {
         systemctl start fail2ban.service
     fi
 
-    systemctl enable fail2ban.service
     systemctl is-active --quiet fail2ban.service || die "fail2ban 服务未正常运行"
 }
 
 main() {
+    if [[ ${1:-} == --check ]]; then
+        detect_system
+        diagnose
+        return
+    fi
+    case ${1:-} in
+        --install-only) INSTALL_ONLY=true ;;
+        "") ;;
+        *) die "用法：fail2ban.sh [--check|--install-only]" ;;
+    esac
     require_root
+    umask 022
     command -v flock >/dev/null 2>&1 || die "缺少 flock 命令"
     detect_system
 
-    install -d -o root -g root -m 0755 "$(dirname "${CONF_FILE}")"
+    mkdir -p "$(dirname "${CONF_FILE}")"
     exec 9>"${CONF_FILE}.lock"
     flock -n 9 || die "已有另一个 fail2ban 配置进程正在运行"
 
     install_package
     build_config
     install_config
+    if $INSTALL_ONLY; then
+        fail2ban-client -t
+        log "已安装并校验配置，服务状态交由迁移脚本处理"
+        return
+    fi
     apply_config
-    log "fail2ban SSH 防护配置完成"
+    local attempt
+    for attempt in {1..10}; do
+        if fail2ban-client status sshd >/dev/null 2>&1; then
+            systemctl enable fail2ban.service
+            log "Fail2Ban 已启动，sshd jail 检查通过"
+            return
+        fi
+        sleep 1
+    done
+    if $CONFIG_CHANGED; then rollback_config; systemctl restart fail2ban.service || true; fi
+    die "sshd jail 未启动，请检查 journalctl -u fail2ban.service -n 50"
 }
 
 main "$@"

@@ -1,206 +1,227 @@
 #!/usr/bin/env bash
+# Run as root: bash install/go.sh [1.24 | 1.24.3 | go1.24.3]
+# With no argument, install the latest stable release. Then source /etc/profile.
 
-###
-# Usage:
-#   # Install latest stable Go
-#   curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s
-#
-#   # Install exact version
-#   curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s 1.24.3
-#
-#   # Install latest patch version in a minor release line
-#   curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s 1.24
-#
-#   source /etc/profile
+set -Eeuo pipefail
+IFS=$'\n\t'
+umask 027
 
-set -euo pipefail
+readonly GO_DL_API="https://go.dev/dl/?mode=json&include=all"
+readonly INSTALL_DIR="/usr/local"
+readonly GO_ROOT="${INSTALL_DIR}/go"
+readonly PROFILE_FILE="/etc/profile"
 
-GO_DL_API="https://go.dev/dl/?mode=json&include=all"
-INSTALL_DIR="/usr/local"
-GO_ROOT="${INSTALL_DIR}/go"
-PROFILE_FILE="/etc/profile"
-REQUESTED_VERSION="${1:-}"
+work_dir=""
+go_backup=""
+profile_tmp=""
+profile_backup=""
+activating=false
+committed=false
 
 log() {
-    echo "[INFO] $*"
+    printf '%s [%s] %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "$2" >&2
 }
 
 die() {
-    echo "[ERROR] $*" >&2
+    log ERROR "$1"
     exit 1
 }
 
-need_root() {
-    [ "$(id -u)" -eq 0 ] || die "Please run as root."
+cleanup() {
+    local status=$?
+    trap - ERR INT TERM
+    # A cleanup error must not prevent restoration of the previous Go tree.
+    set +e
+    if [[ $committed == false ]]; then
+        if [[ -n $profile_backup ]]; then
+            if [[ -e $profile_tmp ]]; then
+                rm -f -- "$profile_backup"
+            else
+                mv -f -- "$profile_backup" "$PROFILE_FILE" || log ERROR "Restore $profile_backup manually."
+            fi
+        fi
+        if [[ $activating == true && ! -e $work_dir/go ]]; then
+            mv -T -- "$GO_ROOT" "$work_dir/go" || log ERROR "Cannot move failed installation aside."
+        fi
+        if [[ -n $go_backup && ( -e $go_backup || -L $go_backup ) ]]; then
+            mv -T -- "$go_backup" "$GO_ROOT" || log ERROR "Restore $go_backup manually."
+        fi
+    fi
+    [[ -z $profile_tmp ]] || rm -f -- "$profile_tmp"
+    if [[ $work_dir == "$INSTALL_DIR"/.go-install.???????? && -d $work_dir ]]; then
+        rm -rf -- "$work_dir"
+    fi
+    return "$status"
 }
 
-need_command() {
-    command -v "$1" >/dev/null 2>&1 || die "Missing required command: $1"
+need_root() {
+    [[ $EUID -eq 0 ]] || die "Please run as root."
 }
 
 detect_arch() {
     case "$(uname -m)" in
-        x86_64 | amd64)
-            echo "amd64"
-            ;;
-        aarch64 | arm64)
-            echo "arm64"
-            ;;
-        armv6l | armv7l)
-            echo "armv6l"
-            ;;
-        i386 | i686)
-            echo "386"
-            ;;
-        *)
-            die "Unsupported architecture: $(uname -m)"
-            ;;
+        x86_64 | amd64) printf 'amd64\n' ;;
+        aarch64 | arm64) printf 'arm64\n' ;;
+        armv6l | armv7l) printf 'armv6l\n' ;;
+        i386 | i686) printf '386\n' ;;
+        *) die "Unsupported architecture: $(uname -m)" ;;
     esac
 }
 
-fetch_go_releases() {
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$GO_DL_API"
-    elif command -v wget >/dev/null 2>&1; then
-        wget -qO- "$GO_DL_API"
-    else
-        die "Missing curl or wget."
-    fi
-}
-
-normalize_version() {
-    local version="$1"
-    version="${version#go}"
-    echo "$version"
-}
-
-resolve_go_version() {
-    local requested
-    local releases
-
-    requested="$(normalize_version "$1")"
-    releases="$2"
-
-    if [ -z "$requested" ]; then
-        printf '%s\n' "$releases" | awk '
-            /"version"[[:space:]]*:/ {
-                line = $0
-                sub(/^.*"version"[[:space:]]*:[[:space:]]*"/, "", line)
-                sub(/".*$/, "", line)
-                if (line ~ /^go[0-9]+\.[0-9]+(\.[0-9]+)?$/) {
-                    print line
-                    exit
-                }
-            }
-        '
-        return
-    fi
-
-    if [[ "$requested" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-        local exact="go${requested}"
-        if printf '%s\n' "$releases" | grep -q "\"version\"[[:space:]]*:[[:space:]]*\"${exact}\""; then
-            echo "$exact"
-            return
-        fi
-        die "Go version not found: ${requested}"
-    fi
-
-    if [[ "$requested" =~ ^[0-9]+\.[0-9]+$ ]]; then
-        local minor_regex
-        minor_regex="$(printf '%s' "$requested" | sed 's/\./\\./g')"
-        local matched
-        matched="$(printf '%s\n' "$releases" | awk -v pattern="^go${minor_regex}\\.[0-9]+$" '
-            /"version"[[:space:]]*:/ {
-                line = $0
-                sub(/^.*"version"[[:space:]]*:[[:space:]]*"/, "", line)
-                sub(/".*$/, "", line)
-                if (line ~ pattern) {
-                    print line
-                    exit
-                }
-            }
-        ')"
-        [ -n "$matched" ] || die "No stable patch release found for Go ${requested}."
-        echo "$matched"
-        return
-    fi
-
-    die "Invalid version format: ${1}. Use empty, 1.24, 1.24.3, or go1.24.3."
-}
-
 download_file() {
-    local url="$1"
-    local output="$2"
-
     if command -v curl >/dev/null 2>&1; then
-        curl -fL "$url" -o "$output"
+        curl -fsSL --retry 3 --connect-timeout 15 --max-time 600 --proto '=https' -o "$2" "$1"
     else
-        wget -O "$output" "$url"
+        wget --tries=3 --timeout=30 -O "$2" "$1"
     fi
+}
+
+resolve_release() {
+    # Read the file directly. An early exit from grep/awk in a pipe can give
+    # the producer SIGPIPE and make a successful lookup fail under pipefail.
+    # Use the private working directory for imports on older RHEL systems.
+    cd "$work_dir" || exit 1
+    "$python" -EsS - "$1" "$2" <<'PY'
+import json
+import re
+import sys
+
+requested, arch = sys.argv[1:]
+try:
+    with open("releases.json") as source:
+        releases = json.load(source)
+    matches = {}
+    for release in releases:
+        version = release["version"]
+        if release["stable"] is not True or not re.match(r"^go[0-9]+[.][0-9]+([.][0-9]+)?\Z", version):
+            continue
+        number = version[2:]
+        if requested and number != requested and not number.startswith(requested + "."):
+            continue
+        matches[tuple(map(int, number.split(".")))] = release
+    if not matches:
+        sys.exit("No stable Go release found for " + (requested or "latest"))
+    release = matches[max(matches)]
+    version = release["version"]
+    filename = version + ".linux-" + arch + ".tar.gz"
+    archives = [f for f in release["files"] if f["filename"] == filename]
+    if len(archives) != 1:
+        sys.exit("Release archive not found or ambiguous: " + filename)
+    checksum = archives[0]["sha256"]
+    if not re.match(r"^[0-9a-f]{64}\Z", checksum):
+        sys.exit("Invalid SHA-256 for " + filename)
+    print(version + "\t" + checksum)
+except (ValueError, KeyError, TypeError):
+    sys.exit("Invalid Go release metadata.")
+PY
+}
+
+check_go() {
+    local root=$1 actual
+    [[ -x $root/bin/go ]] || return 1
+    actual=$(GOROOT="$root" GOTOOLCHAIN=local "$root/bin/go" version) || return 1
+    [[ $actual == "go version $version linux/${arch/armv6l/arm}" ]]
+}
+
+install_go() {
+    local filename="$version.linux-$arch.tar.gz" backup="$INSTALL_DIR/go.backup.${work_dir##*.}" actual
+    log INFO "Downloading $filename"
+    download_file "https://go.dev/dl/$filename" "$work_dir/$filename"
+    actual=$(sha256sum "$work_dir/$filename")
+    [[ ${actual%% *} == "$checksum" ]] || die "SHA-256 mismatch for $filename."
+
+    # Extract a clean, world-readable tree on the destination filesystem.
+    (umask 022; tar --no-same-owner -xzf "$work_dir/$filename" -C "$work_dir")
+    check_go "$work_dir/go" || die "Staged Go failed version verification."
+
+    if [[ -e $GO_ROOT || -L $GO_ROOT ]]; then
+        [[ ! -e $backup && ! -L $backup ]] || die "Go backup path is already in use."
+        go_backup=$backup
+        mv -T -- "$GO_ROOT" "$go_backup"
+    fi
+    activating=true
+    mv -T -- "$work_dir/go" "$GO_ROOT"
+    check_go "$GO_ROOT" || die "Installed Go failed version verification."
 }
 
 ensure_profile() {
-    if ! grep -q "export GOROOT=${GO_ROOT}" "$PROFILE_FILE"; then
-        cp -a "$PROFILE_FILE" "${PROFILE_FILE}.$(date +%Y%m%d%H%M).bak"
-        cat >> "$PROFILE_FILE" <<EOF
-
-###### go environment #######
-export GOROOT=${GO_ROOT}
-export GOPATH=\$HOME/go
-export GOBIN=\$GOPATH/bin
-export PATH=\$GOBIN:\$GOROOT/bin:\$PATH
-EOF
-        log "Go environment added to ${PROFILE_FILE}."
-    else
-        log "Go environment already exists in ${PROFILE_FILE}."
+    local begin='# BEGIN MANAGED BLOCK: hotcoin-go' end='# END MANAGED BLOCK: hotcoin-go'
+    profile_tmp=$(mktemp "$PROFILE_FILE.go.XXXXXXXX")
+    cp -a -- "$PROFILE_FILE" "$profile_tmp"
+    awk -v begin="$begin" -v end="$end" -v root="$GO_ROOT" '
+        function render() {
+            print begin
+            print "export GOROOT=" root
+            print "export GOPATH=$HOME/go"
+            print "export GOBIN=$GOPATH/bin"
+            print "export PATH=$GOBIN:$GOROOT/bin:$PATH"
+            print end
+        }
+        $0 == begin { if (seen++) exit 1; block = 1; render(); next }
+        $0 == end { if (!block) exit 1; block = 0; next }
+        !block {
+            if ($0 == "export GOROOT=" root) old_root = 1
+            if ($0 == "export GOPATH=$HOME/go") old_path = 1
+            if ($0 == "export GOBIN=$GOPATH/bin") old_bin = 1
+            if ($0 == "export PATH=$GOBIN:$GOROOT/bin:$PATH") old_export = 1
+            print
+        }
+        END {
+            if (block) exit 1
+            if (!seen && !(old_root && old_path && old_bin && old_export)) { print ""; render() }
+        }
+    ' "$PROFILE_FILE" > "$profile_tmp" || die "Cannot safely update Go settings in $PROFILE_FILE."
+    if cmp -s "$PROFILE_FILE" "$profile_tmp"; then
+        return
     fi
+    bash -n "$profile_tmp"
+    profile_backup=$(mktemp "$PROFILE_FILE.go.bak.XXXXXXXX")
+    cp -a -- "$PROFILE_FILE" "$profile_backup"
+    mv -f -- "$profile_tmp" "$PROFILE_FILE"
+    log INFO "Updated $PROFILE_FILE. Backup: $profile_backup"
 }
 
 main() {
+    local requested=${1:-} arch python cmd release version checksum
+    [[ $# -le 1 && ( -z $requested || $requested =~ ^(go)?[0-9]+[.][0-9]+([.][0-9]+)?$ ) ]] ||
+        die "Usage: bash go.sh [1.24 | 1.24.3 | go1.24.3]"
     need_root
-    need_command tar
-    need_command awk
-    need_command grep
-    need_command sed
+    [[ $(uname -s) == Linux ]] || die "This installer supports Linux only."
+    arch=$(detect_arch)
+    for cmd in awk cmp cp flock gzip mktemp mv rm sha256sum tar; do
+        command -v "$cmd" >/dev/null || die "Missing required command: $cmd"
+    done
+    command -v curl >/dev/null || command -v wget >/dev/null || die "Missing curl or wget."
+    for python in python3 /usr/libexec/platform-python python; do
+        command -v "$python" >/dev/null && break
+    done
+    command -v "$python" >/dev/null || die "Install Python 3 to read the Go release list."
+    [[ -d $INSTALL_DIR && -f $PROFILE_FILE && ! -L $PROFILE_FILE ]] ||
+        die "Expected $INSTALL_DIR and a regular $PROFILE_FILE."
+    [[ ${HOME:-} == /* && -d $HOME ]] || die "Invalid HOME."
 
-    local goos="linux"
-    local goarch
-    local releases
-    local version
-    local filename
-    local download_url
-    local tmp_dir
-    local archive
+    exec 9>>"$INSTALL_DIR/.go-install.lock"
+    flock -n 9 || die "Another Go installation is running."
+    work_dir=$(mktemp -d "$INSTALL_DIR/.go-install.XXXXXXXX")
+    log INFO "Fetching Go release list from official API..."
+    download_file "$GO_DL_API" "$work_dir/releases.json"
+    release=$(resolve_release "${requested#go}" "$arch")
+    read -r version checksum <<< "$release"
 
-    goarch="$(detect_arch)"
-    log "Fetching Go release list from official API..."
-    releases="$(fetch_go_releases)"
-
-    version="$(resolve_go_version "$REQUESTED_VERSION" "$releases")"
-    [ -n "$version" ] || die "Cannot resolve Go version."
-
-    filename="${version}.${goos}-${goarch}.tar.gz"
-    if ! printf '%s\n' "$releases" | grep -q "\"filename\"[[:space:]]*:[[:space:]]*\"${filename}\""; then
-        die "Release archive not found for ${version} ${goos}/${goarch}."
+    if check_go "$GO_ROOT"; then
+        log INFO "$version linux/$arch is already installed."
+    else
+        install_go
     fi
-
-    download_url="https://go.dev/dl/${filename}"
-    tmp_dir="$(mktemp -d)"
-    archive="${tmp_dir}/${filename}"
-
-    log "Installing ${version} for ${goos}/${goarch}..."
-    log "Downloading ${download_url}"
-    download_file "$download_url" "$archive"
-
-    rm -rf "$GO_ROOT"
-    tar -C "$INSTALL_DIR" -xzf "$archive"
-    mkdir -p "$HOME/go/bin"
     ensure_profile
-
-    rm -rf "$tmp_dir"
-
-    log "Installed: $("${GO_ROOT}/bin/go" version)"
-    log "Run 'source /etc/profile' or open a new shell before using go from PATH."
+    mkdir -p -- "$HOME/go/bin"
+    committed=true
+    [[ -z $go_backup ]] || log INFO "Previous installation: $go_backup"
+    log INFO "Ready: $version linux/$arch. Run 'source /etc/profile' or open a new shell."
 }
 
+trap 'log ERROR "Command failed at line $LINENO (exit $?)"' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 main "$@"

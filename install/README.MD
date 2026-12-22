@@ -25,15 +25,37 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 
 ## tinyproxy
 
+使用 root 在 systemd 主机上运行。已安装时重复执行会检查并修复运行权限、启动状态和出站规则。首次安装保留已有配置及访问规则，完全没有配置时监听 `0.0.0.0` 并允许全部 IPv4 来源，请提前通过安全组和防火墙限制访问。脚本不开放入站端口。
+
+- 运行 `sudo bash install/tinyproxy.sh` 会启用并启动服务，通过 systemd 强制使用非 root 的 `tinyproxy` 用户和组，清空服务进程能力集，检查实际进程 UID。已有配置必须允许该用户读取，默认端口为 8888。
+- 自动安装 nftables，只管理 `inet tinyproxy_egress` 表。限制该 UID 主动连接本机、内网、共享地址、云元数据、链路本地及其他特殊地址。允许对入站连接的回包。实际目标地址由内核检查，包含域名解析和 CONNECT 请求。公网中继或其他代理的后续转发不在本机规则控制范围内。
+- Tinyproxy 单独使用阿里云公共 DNS（223.5.5.5 和 223.6.6.6），需要允许出站 DNS。不会覆盖主机的 `/etc/resolv.conf`。依赖私网 DNS 或私网上游代理的配置将无法使用。
+- 启动前强制加载规则，加载失败会阻止本次启动。脚本失败会尝试恢复原有规则、配置和服务状态，原服务可能仍未加固。全局清空 nftables 规则后请立即重新运行脚本。`system_migrate.sh` 恢复 Tinyproxy 服务时会自动执行同一套加固，使用 `--skip-services` 时跳过。
+
+```bash
+sudo bash install/tinyproxy.sh
+sudo systemctl show tinyproxy.service -p User -p Group -p MainPID
+sudo nft list table inet tinyproxy_egress
+```
+
+APT、DNF 或 YUM 明确缺包时自动安装编译依赖，下载固定的 Tinyproxy 官方源码并校验 SHA-256，安装到 `/usr/local/sbin/tinyproxy`。失败时清理本次源码安装、还原配置和服务状态，保留包管理器已安装的软件及依赖。
+
 ```shell
-curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/tinyproxy.sh | bash -s 
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/tinyproxy.sh | bash -s
 ```
 
 ## fail2ban
 
 ```shell
-curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/fail2ban.sh | bash -s
+# 在仓库根目录检查软件源和候选包，不安装软件或修改服务
+bash install/fail2ban.sh --check
+sudo bash install/fail2ban.sh
+sudo fail2ban-client status sshd
 ```
+
+Anolis OS 和 Alibaba Cloud Linux 优先使用已启用仓库中的 `fail2ban`，缺包时尝试 `fail2ban-server`。脚本检测 Python systemd 日志绑定，按需安装后端依赖。如果缺少绑定且 rsyslog 正在运行、`/var/log/secure` 可读，则改为监视该文件，请确认 SSH 日志实际写入。两个 RPM 都无法提供服务时，下载 [Fail2Ban 1.1.1 官方源码](https://github.com/fail2ban/fail2ban/releases/tag/1.1.1)，校验 SHA-256，再通过系统 Python 3.8+ 创建独立环境 `/opt/fail2ban-1.1.1`，共享系统日志绑定。需要 venv、sqlite3、GNU tar 和 HTTPS 访问 codeload.github.com。已有残缺安装时停止，避免覆盖。
+
+优先使用运行中的 firewalld 和 rich rules，否则使用 nftables。独立运行时验证配置、启动服务并检查 sshd jail。`--install-only` 仅安装和校验配置，不主动启停服务，供迁移调用。源码安装失败时清理本次程序和服务单元，已安装的依赖和已补齐的默认配置可能保留。脚本不会在这些系统上自动安装通用 EPEL 源。
 
 ## git
 
@@ -43,16 +65,19 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 
 ## GOLANG
 
+在 Linux 上以 root 运行。需要 Bash、Python（推荐 Python 3）、`curl` 或 `wget`、`flock`、`sha256sum`、`tar` 和 `gzip`。脚本从 Go 官方发布列表中选择稳定版，支持 amd64、arm64、armv6l 和 386。
+
 ```shell
-# install latest stable Go
-curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s && source /etc/profile
+# 在仓库根目录选择一条安装命令
+bash install/go.sh 1.24      # 1.24 系列的最新稳定补丁
+bash install/go.sh 1.24.3    # 指定补丁版本，也接受 go1.24.3
+bash install/go.sh           # 最新稳定版
 
-# install latest patch release for Go 1.24
-curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s 1.24 && source /etc/profile
-
-# install exact Go version
-curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/go.sh | bash -s 1.24.3 && source /etc/profile
+source /etc/profile
+go version
 ```
+
+脚本校验官方 SHA-256，在临时目录验证新版本，再替换 `/usr/local/go`。版本和架构已匹配时跳过安装包下载。升级成功后旧目录保留在 `/usr/local/go.backup.*`，安装后验证失败会尝试还原。脚本还会创建 `$HOME/go/bin`，按需更新 `/etc/profile`，变更前备份到 `/etc/profile.go.bak.*`。
 
 ## Rust&Cargo
 
