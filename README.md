@@ -30,6 +30,7 @@ Most scripts are designed for Ubuntu servers, with a few scripts also detecting 
 │   ├── auto_parted.sh               # Auto partition, format, mount data disk
 │   ├── cleanup-system-logs.sh       # Rotate and clean system logs by age/size
 │   ├── crontab-backup-restore.sh    # Backup and restore the current user's crontab
+│   ├── rsync-dir-backup.sh          # Parallel rsync directory backup
 │   ├── fastdir-backup.sh            # Fast tar/zstd directory backup and staged restore
 │   ├── firewalld_rules_manager.sh   # Export and import firewalld configuration
 │   ├── harden_sshd.sh               # Harden sshd password/root login settings
@@ -192,6 +193,17 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/update
 
 ## DevOps Scripts
 
+### Parallel directory backup with rsync
+
+Run on Linux with rsync 3.1.3 or later. The default command copies the contents of `/root` into `/coins/backups/root` with up to eight processes. Use absolute paths and an empty or new destination.
+
+```bash
+sudo bash devops/rsync-dir-backup.sh
+sudo bash devops/rsync-dir-backup.sh --src /data/app --dest /mnt/backups/app --jobs 16
+```
+
+The backup warns and continues when source files disappear or the final pass transfers additional files or removes stale entries. Deleted files may be absent and active files may be inconsistent. Permission failures, disk errors and other transfer failures still stop the backup.
+
 ### Fast Directory Backup
 
 The main dependencies are `zstd`, `rsync`, GNU `tar`, `flock`, and `sha256sum`. On Ubuntu/Debian, normally only the following additional packages are needed; then make the script executable:
@@ -244,6 +256,17 @@ Speed-oriented backup with an exclusion:
   --threads 0 \
   --level 1 \
   --exclude '.cache'
+```
+
+Missing archive directories are created automatically. If files change during creation (GNU tar exit code 1), the script prints a warning, tests the compressed archive and generates its SHA-256 checksum. Changed files may be inconsistent. Fatal tar errors, compression failures and failed archive tests still stop the backup.
+
+If PM2 is running, optionally use these exclusions to skip active logs and sockets while retaining `.pm2/dump.pm2`. Pause writes first if the logs must be included.
+
+```bash
+sudo ./devops/fastdir-backup.sh backup --source /root \
+  --output "/coins/backups/root-$(date +%Y%m%d-%H%M%S).tar.zst" \
+  --threads 0 --level 1 --exclude './.pm2/pm2.log' \
+  --exclude './.pm2/logs' --exclude './.pm2/*.sock'
 ```
 
 Additional options include `--threads 16`, repeatable `--exclude` patterns, `--one-file-system`, compression levels `1` through `19`, and `--staging-dir /data/tmp` for restore extraction on another disk.

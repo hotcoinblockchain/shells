@@ -48,7 +48,7 @@ Usage:
 
 Backup options:
   --source DIR              Directory whose CONTENTS will be archived.
-  --output FILE             Output .tar.zst archive path.
+  --output FILE             Output .tar.zst path; missing parent directories are created.
   --threads N               zstd worker threads; 0 = all CPU cores (default: 0).
   --level N                 zstd compression level 1..19 (default: 3).
   --exclude PATTERN         tar exclude pattern; repeatable.
@@ -69,6 +69,7 @@ Examples:
   ${SCRIPT_NAME} verify --archive /backup/root-2026-08-12.tar.zst
 
 Notes:
+  * Files changing during archive creation trigger a warning. Their contents may be inconsistent.
   * If --source is /root, the archive contains the contents of /root, not a top-level root/ folder.
   * Restore to an existing non-empty directory requires --merge intentionally.
   * Source or destination '/' is rejected as a safety guard.
@@ -269,13 +270,23 @@ validate_archive() {
 backup_action() {
   SOURCE=$(canonical_existing_dir "$SOURCE")
   reject_dangerous_dir "$SOURCE" "source"
-  OUTPUT=$(canonical_future_path "$OUTPUT")
+  [[ $OUTPUT == /* && $OUTPUT != */ && $OUTPUT != */. && $OUTPUT != */.. ]] || fatal "Expected an absolute archive file path"
+  [[ $THREADS =~ ^[0-9]+$ ]] || fatal "--threads must be a non-negative integer"
+  [[ $LEVEL =~ ^[0-9]+$ ]] && (( LEVEL >= 1 && LEVEL <= 19 )) || fatal "--level must be an integer from 1 to 19"
 
+  local parent
+  parent=$(dirname -- "$OUTPUT")
+  [[ ! -L $parent && ! -L $OUTPUT && ! -L ${OUTPUT}.sha256 ]] || fatal "Refusing symlink output or parent"
+  if [[ ! -d $parent ]]; then
+    [[ $parent/ != */../* ]] || fatal "Cannot create an output directory through '..'"
+    parent=$(realpath -m -- "$parent")
+    path_is_inside "$parent" "$SOURCE" && fatal "Output directory must not be inside the source directory"
+    (umask 077 && mkdir -p -- "$parent")
+  fi
+  OUTPUT=$(canonical_future_path "$OUTPUT")
   path_is_inside "$OUTPUT" "$SOURCE" && fatal "Output archive must not be inside the source directory"
   [[ ! -e $OUTPUT ]] || fatal "Output already exists: $OUTPUT"
   [[ ! -e ${OUTPUT}.sha256 ]] || fatal "Checksum sidecar already exists: ${OUTPUT}.sha256"
-  [[ $THREADS =~ ^[0-9]+$ ]] || fatal "--threads must be a non-negative integer"
-  [[ $LEVEL =~ ^[0-9]+$ ]] && (( LEVEL >= 1 && LEVEL <= 19 )) || fatal "--level must be an integer from 1 to 19"
 
   check_backup_space
 
@@ -303,7 +314,15 @@ backup_action() {
   tar_args+=(.)
 
   log INFO "Backing up $SOURCE -> $OUTPUT using zstd threads=$THREADS level=$LEVEL"
-  tar "${tar_args[@]}" | zstd -q -T"$THREADS" "-${LEVEL}" -c > "$TMP_ARCHIVE"
+  # GNU tar --create returns 1 for changes during archival, 2 for fatal errors.
+  # Capture both statuses before another command resets PIPESTATUS.
+  local -a status
+  tar "${tar_args[@]}" | zstd -q -T"$THREADS" "-${LEVEL}" -c > "$TMP_ARCHIVE" || {
+    status=("${PIPESTATUS[@]}")
+    (( status[1] == 0 )) || fatal "zstd failed (exit ${status[1]}); backup not published"
+    (( status[0] == 1 )) || fatal "tar failed (exit ${status[0]}); backup not published"
+    log WARN "Files changed during backup and may be inconsistent. Continuing with archive validation."
+  }
 
   zstd -q -t -- "$TMP_ARCHIVE"
   hash=$(sha256sum -- "$TMP_ARCHIVE" | awk '{print $1}')

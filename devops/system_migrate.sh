@@ -8,12 +8,14 @@ IFS=$'\n\t'
 umask 077
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.0.0"
+readonly SCRIPT_VERSION="1.1.0"
 readonly APT_SERVICE_POLICY="/usr/sbin/policy-rc.d"
 
 TEMP_DIR=""
 PARTIAL_ARCHIVE=""
 SERVICE_POLICY_TEMP=""
+FSTAB_TEMP=""
+KEYS_TEMP=""
 ASSUME_YES=false
 DRY_RUN=false
 
@@ -33,6 +35,12 @@ remove_service_policy() {
 cleanup() {
   [[ "$BASH_SUBSHELL" -eq 0 ]] || return 0
   remove_service_policy
+  if [[ -n "$KEYS_TEMP" ]]; then
+    rm -f -- "$KEYS_TEMP"
+  fi
+  if [[ -n "$FSTAB_TEMP" ]]; then
+    rm -f -- "$FSTAB_TEMP"
+  fi
   if [[ -n "${TEMP_DIR}" && -d "${TEMP_DIR}" ]]; then
     rm -rf -- "${TEMP_DIR}"
   fi
@@ -51,6 +59,8 @@ usage() {
   system_migrate.sh backup [选项]
   system_migrate.sh restore --archive <备份包> [选项]
   system_migrate.sh inspect --archive <备份包>
+  system_migrate.sh fingerprint
+  system_migrate.sh compare --archive <备份包>
 
 备份选项：
   -o, --output FILE          备份包完整路径，扩展名决定格式：
@@ -65,22 +75,37 @@ usage() {
   -a, --archive FILE         要恢复的备份包
       --skip-packages        不安装源机已安装的 nginx、tinyproxy、cron、firewalld
                              默认跳过目标 APT 找不到或没有安装候选的包，并列出清单
-      --skip-files           不恢复文件
+      --skip-files           跳过普通文件恢复，不影响显式指定的 --restore-fstab
+      --restore-fstab        仅合并目标机存在且无冲突的 UUID 数据盘，不执行挂载
+      --fingerprint-mode MODE  auto（默认）或 strict（仅 SAME_SYSTEM 可恢复）
+      --allow-cross-host ITEM  跨机单独放行 fstab 或下方数据目录名，可重复
+                               fstab 还需 --restore-fstab，不能放行防火墙状态
       --skip-crontabs        不恢复用户 crontab
       --skip-services        不按备份校正选定服务的启用和运行状态
       --dry-run              只显示恢复计划，不做任何更改
   -y, --yes                  不询问确认（适合自动化）
 
+恢复前自动保存原配置到 /var/backups/system-migrate.*（保留供人工核查）。
+单项失败自动回滚对应配置，APT 安装及其副作用无法完整撤销。
+恢复时独立项失败后继续，最后逐项汇总。退出码 0 表示无失败（可能有跳过），
+2 表示存在失败项，1 表示参数、备份包、权限或锁等前置检查失败。
+
 inspect 只读取备份包，显示来源机器、时间、系统版本和内容概要。
 
 默认文件范围：
   /root/.ssh /etc/fstab /etc/crontab
+  /etc/fstab 默认只备份。合并时保留目标配置，跳过系统目录、swap 和非 UUID 项。
   /etc/nginx/nginx.conf /etc/nginx/sites-available/default /etc/nginx/conf.d
   /etc/tinyproxy /etc/firewalld（存在时备份整个配置目录）
   用户 crontab 仍通过 crontab 命令导出并保存到备份元数据。
   其他文件或目录可用 --include 添加，例如 --include /home/alice/.ssh。
   恢复按源机安装记录选服务，校验配置后按源机记录启用和运行服务。
-  firewalld 的规则可能影响管理连接，请先核对目标机的网卡与管理端口。
+  .ssh/authorized_keys 单独合并，按公钥去重，保留目标机已有授权及限制。
+  重装及跨机器仍恢复 /root/.ssh（含私钥），请妥善保护备份包。
+  主机不一致、冲突、指纹缺失（包括旧包）时，默认跳过 fstab 和服务原始数据。
+  仅同机且网卡指纹一致时同步 firewalld 状态。否则仅恢复并离线校验配置，
+  保留已有服务状态，新装不启用，核对网卡和管理端口后人工开启。
+  --yes 不绕过设备判断。指纹只用于防误操作，仅恢复可信备份包。
 
 --include-service-data 还会尝试包含：
   /var/lib/mysql /var/lib/postgresql /var/lib/redis /var/lib/docker
@@ -148,10 +173,135 @@ write_if_command() {
   fi
 }
 
+# The archive contains data, never shell assignments. Keep stable host signals
+# separate from installation, disk and interface identifiers.
+HOST_MATCH=UNKNOWN
+FIREWALL_MANUAL=true
+FIREWALL_FILES=false
+ALLOW_CROSS=""
+
+identity_value() {
+  [[ -r "$1" ]] || return 0
+  LC_ALL=C awk 'NR==1 {
+    gsub(/^[[:space:]]+|[[:space:]]+$/, "")
+    value=tolower($0)
+    if (value !~ /^(unknown|none|null|not specified|not applicable|default string|system serial number|to be filled by o.e.m.|iid-local01|uninitialized|[0-]+|[f-]+)$/) print value
+    exit
+  }' "$1" 2>/dev/null || true
+}
+
+fingerprint_field() {
+  local digest
+  [[ -n "$2" ]] || return 0
+  digest="$(printf 'system-migrate/v1/%s\0%s' "$1" "$2" | sha256sum)"
+  printf '%s\t%s\n' "$1" "${digest%% *}"
+}
+
+collect_fingerprint() {
+  local root="${TARGET_ROOT%/}" uuid machine cloud instance iface mac disk
+  require_command sha256sum
+  printf 'version\t1\n'
+  uuid="$(identity_value "$root/sys/class/dmi/id/product_uuid")"
+  if [[ "$uuid" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]]; then
+    fingerprint_field product_uuid "$uuid"
+  fi
+  fingerprint_field product_serial "$(identity_value "$root/sys/class/dmi/id/product_serial")"
+  fingerprint_field board_serial "$(identity_value "$root/sys/class/dmi/id/board_serial")"
+  cloud="$(identity_value "$root/run/cloud-init/cloud-id")"
+  if [[ -z "$cloud" && -r "$root/var/lib/cloud/data/instance-id" ]]; then
+    cloud="$(cloud-id 2>/dev/null || true)"
+  fi
+  instance="$(identity_value "$root/var/lib/cloud/data/instance-id")"
+  case "$cloud" in
+    ''|nocloud|configdrive) ;;
+    *) if [[ -n "$instance" ]]; then fingerprint_field cloud_instance "$cloud/$instance"; fi ;;
+  esac
+  machine="$(identity_value "$root/etc/machine-id")"
+  if [[ "$machine" =~ ^[0-9a-f]{32}$ ]]; then
+    fingerprint_field machine_id "$machine"
+  fi
+  fingerprint_field root_uuid "$(findmnt -nro UUID / 2>/dev/null || true)"
+  while IFS= read -r disk; do
+    fingerprint_field storage "$disk"
+  done < <(lsblk -nr -o WWN,SERIAL,UUID,PARTUUID,FSTYPE 2>/dev/null | LC_ALL=C sort -u || true)
+  for iface in "$root"/sys/class/net/*; do
+    [[ -e "$iface/device" ]] || continue
+    mac="$(ethtool -P "${iface##*/}" 2>/dev/null | awk '{print tolower($NF)}' || true)"
+    if [[ ! "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ || "$mac" == 00:00:00:00:00:00 ]]; then
+      grep -qx 0 "$iface/addr_assign_type" 2>/dev/null || continue
+      mac="$(identity_value "$iface/address")"
+    fi
+    if [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ && "$mac" != 00:00:00:00:00:00 ]]; then
+      fingerprint_field network "${iface##*/}/$mac"
+    fi
+  done
+}
+
+compare_fingerprint() {
+  local source="$1/fingerprint/v1.tsv" target="$TEMP_DIR/local-fingerprint" result
+  HOST_MATCH=UNKNOWN
+  FIREWALL_MANUAL=true
+  collect_fingerprint >"$target"
+  printf '\n--- 设备指纹检查 ---\n'
+  if [[ ! -f "$source" || -L "$source" || -L "$1/fingerprint" ]]; then
+    printf '备份缺少可用的 v1 设备指纹\n'
+  else
+    # Weak identifiers can veto an inconsistent match but never establish
+    # host identity by themselves. No host match from a cloned disk alone.
+    result="$(awk -F '\t' -v report="$TEMP_DIR/fingerprint-report" '
+      FNR==1 { file++ }
+      $1=="version" { if (FNR!=1 || $2!="1" || NF!=2) bad=1; else version[file]=1; next }
+      NF!=2 || length($2)!=64 || $2 ~ /[^0-9a-f]/ { bad=1; next }
+      {
+        k=file SUBSEP $1
+        if (k in data && $1!="network" && $1!="storage") bad=1
+        data[k]=data[k] $2
+      }
+      function compare(key, a,b) {
+        a=data[1,key]; b=data[2,key]
+        return (!a || !b) ? 0 : (a==b ? 1 : -1)
+      }
+      END {
+        if (bad || !version[1] || !version[2]) {print "UNKNOWN 0"; exit}
+        n=split("cloud_instance product_uuid product_serial board_serial machine_id root_uuid storage network",keys," ")
+        for (i=1;i<=n;i++) {
+          value[i]=compare(keys[i])
+          printf "%-16s %s\n", keys[i], (value[i]>0?"一致":value[i]<0?"不一致":"缺少信息") > report
+        }
+        yes=value[1]>0 || value[2]>0 || (value[3]>0 && value[4]>0)
+        no=value[1]<0 || value[2]<0 || (value[3]<0 && value[4]<0)
+        if (yes && (no || value[3]<0 || value[4]<0)) state="CONFLICT"
+        else if (no) state=(value[5]>0 ? "CONFLICT" : "DIFFERENT_HOST")
+        else if (!yes) state="UNKNOWN"
+        else state=(value[5]>0 && value[6]>=0 ? "SAME_SYSTEM" : "SAME_HOST")
+        print state, value[8]
+      }' "$source" "$target")"
+    if [[ -s "$TEMP_DIR/fingerprint-report" ]]; then
+      cat "$TEMP_DIR/fingerprint-report"
+    fi
+    HOST_MATCH="${result%% *}"
+    if same_host && [[ "${result#* }" == 1 ]]; then FIREWALL_MANUAL=false; fi
+  fi
+  printf '设备判断 %s\n' "$HOST_MATCH"
+  if $FIREWALL_MANUAL; then
+    printf 'firewalld 仅恢复配置，不同步运行和自启状态。请核对管理端口后人工启用。\n'
+  fi
+}
+
+same_host() {
+  [[ "$HOST_MATCH" == SAME_SYSTEM || "$HOST_MATCH" == SAME_HOST ]]
+}
+
+allow_item() {
+  same_host || [[ "$ALLOW_CROSS" == *" $1 "* ]]
+}
+
+
 collect_metadata() {
   local meta_dir="$1"
   mkdir -p "${meta_dir}/apt" "${meta_dir}/systemd" "${meta_dir}/crontabs" \
-    "${meta_dir}/accounts" "${meta_dir}/inventory"
+    "${meta_dir}/accounts" "${meta_dir}/inventory" "${meta_dir}/fingerprint"
+  collect_fingerprint >"$meta_dir/fingerprint/v1.tsv"
 
   {
     printf 'format_version=1\n'
@@ -382,19 +532,24 @@ show_manifest() {
 }
 
 inspect_main() {
-  local archive=""
+  local action="$1" archive=""
+  shift
   while (($#)); do
     case "$1" in
       -a|--archive) [[ $# -ge 2 ]] || die "$1 缺少参数"; archive="$2"; shift 2 ;;
       -h|--help) usage; exit 0 ;;
-      *) die "未知 inspect 选项：$1" ;;
+      *) die "未知 $action 选项：$1" ;;
     esac
   done
-  [[ -n "${archive}" ]] || die "inspect 必须指定 --archive"
+  [[ -n "${archive}" ]] || die "$action 必须指定 --archive"
   require_command tar
   validate_archive "${archive}"
   extract_metadata "${archive}"
   show_manifest "${TEMP_DIR}/.system-migrate/manifest"
+  if [[ "$action" == compare ]]; then
+    compare_fingerprint "$TEMP_DIR/.system-migrate"
+    return 0
+  fi
   printf '\n--- 内容概要 ---\n'
   printf '压缩包大小: %s\n' "$(du -h -- "${archive}" | awk '{print $1}')"
   printf '归档条目数: %s\n' "$(list_archive "${archive}" | wc -l | tr -d ' ')"
@@ -422,77 +577,329 @@ list_migratable_packages() {
   ' "$inventory"
 }
 
-install_apt_batch() {
-  local skipped_file="$1"
-  shift
-  local -a packages=("$@") remaining=() missing=()
-  local diagnostics rc line name package unavailable
+# Keep the report in the parent shell. Item functions used in an if/||
+# condition must propagate errors explicitly: Bash suppresses errexit there.
+declare -a RESTORE_RESULTS=()
+RESTORE_OK=0
+RESTORE_FAILED=0
+RESTORE_SKIPPED=0
+FAILED_CONFIGS=""
+FAILED_INSTALLS=""
 
-  while ((${#packages[@]})); do
-    # Let APT resolve aliases and virtual packages before deciding what to skip.
-    # Handle simulation errors here. The subshell must not run restore cleanup.
-    if diagnostics="$(trap - ERR EXIT; LC_ALL=C apt-get -s install --no-install-recommends "${packages[@]}" 2>&1)"; then
-      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 \
-        apt-get install -y --no-install-recommends "${packages[@]}"
-      return
-    else
-      rc=$?
-    fi
+readonly TARGET_ROOT="/"
+SNAPSHOT_DIR=""
+ROLLBACK_OK=0
+ROLLBACK_FAILED=0
+declare -a ROLLBACK_RESULTS=()
+declare -a FILE_MEMBER=() FILE_GROUP=() FILE_STATUS=() FILE_RESULT=()
+FILE_COUNT=0
 
-    missing=()
-    while IFS= read -r line; do
-      case "$line" in
-        'E: Unable to locate package '*) name="${line#E: Unable to locate package }" ;;
-        "E: Package '"*"' has no installation candidate")
-          name="${line#E: Package \'}"
-          name="${name%\' has no installation candidate}"
-          ;;
-        E:*)
-          printf '%s\n' "$diagnostics" >&2
-          return "$rc"
-          ;;
-        *) continue ;;
-      esac
+rollback_result() {
+  local status="$1" item="$2" reason="$3"
+  if [[ "$status" == 成功 ]]; then
+    ROLLBACK_OK=$((ROLLBACK_OK + 1))
+  else
+    ROLLBACK_FAILED=$((ROLLBACK_FAILED + 1))
+    warn "$item 回滚失败，$reason"
+  fi
+  ROLLBACK_RESULTS+=("[回滚$status] $item — $reason")
+}
 
-      # Only skip packages explicitly requested in this batch.
-      unavailable=false
-      for package in "${packages[@]}"; do
-        if [[ "$package" == "$name" ]]; then
-          unavailable=true
-          break
-        fi
-      done
-      if ! ${unavailable}; then
-        printf '%s\n' "$diagnostics" >&2
-        return "$rc"
-      fi
-      missing+=("$name")
-    done <<< "$diagnostics"
-
-    if ((${#missing[@]} == 0)); then
-      printf '%s\n' "$diagnostics" >&2
-      return "$rc"
-    fi
-
-    remaining=()
-    for package in "${packages[@]}"; do
-      unavailable=false
-      for name in "${missing[@]}"; do
-        if [[ "$package" == "$name" ]]; then
-          unavailable=true
-          break
-        fi
-      done
-      if ${unavailable}; then
-        warn "目标 APT 无可安装版本，跳过：${package}"
-        printf '%s\n' "$package" >>"$skipped_file"
-      else
-        remaining+=("$package")
-      fi
+# Archive only the entries that can be overwritten. Keep an explicit manifest
+# of missing paths so a rollback never recursively deletes an existing tree.
+snapshot_paths() {
+  local base="$1" path parent target
+  : >"$base.existing" || return
+  : >"$base.absent" || return
+  while IFS= read -r path; do
+    case "/$path/" in
+      *//*|*/./*|*/../*|*\\*|/var/backups/*|/run/lock/system-migrate.lock/*) return 1 ;;
+    esac
+    target="${TARGET_ROOT%/}/$path"
+    parent="${target%/*}"
+    while [[ -n "$parent" && "$parent/" != "$TARGET_ROOT" ]]; do
+      [[ ! -L "$parent" ]] || return 1
+      parent="${parent%/*}"
     done
-    [[ ${remaining[0]+set} ]] || return 0
-    packages=("${remaining[@]}")
+    if [[ -e "$target" || -L "$target" ]]; then
+      printf '%s\0' "$path" >>"$base.existing" || return
+    else
+      printf '%s\n' "$path" >>"$base.absent" || return
+    fi
+  done <"$base.paths"
+  LC_ALL=C sort -ru -o "$base.absent" "$base.absent" || return
+  if [[ -s "$base.existing" ]]; then
+    tar -cpf "$base.tar" --numeric-owner --acls --xattrs --no-recursion \
+      -C "$TARGET_ROOT" --null -T "$base.existing" || return
+    tar -tf "$base.tar" >/dev/null || return
+  fi
+}
+
+restore_snapshot() {
+  local base="$1" path target parent rc=0
+  [[ -f "$base.absent" && -f "$base.existing" ]] || return 1
+  if [[ -s "$base.existing" ]]; then
+    tar -tf "$base.tar" >/dev/null || return 1
+  fi
+  while IFS= read -r path; do
+    target="${TARGET_ROOT%/}/$path"
+    parent="${target%/*}"
+    while [[ -n "$parent" && "$parent/" != "$TARGET_ROOT" ]]; do
+      if [[ -L "$parent" ]]; then return 1; fi
+      parent="${parent%/*}"
+    done
+    if [[ -L "$target" || -f "$target" ]]; then
+      rm -f -- "$target" || rc=1
+    elif [[ -d "$target" ]]; then
+      rmdir -- "$target" || rc=1
+    elif [[ -e "$target" ]]; then
+      rc=1
+    fi
+  done <"$base.absent"
+  if [[ -s "$base.existing" ]]; then
+    tar -xpf "$base.tar" --numeric-owner --acls --xattrs -C "$TARGET_ROOT" || rc=1
+  fi
+  return "$rc"
+}
+
+rollback_files() {
+  local group="$1" i path index status
+  for ((i=FILE_COUNT; i>0; i--)); do
+    [[ "${FILE_GROUP[i]}" == "$group" && "${FILE_STATUS[i]}" == pending ]] || continue
+    path="${FILE_MEMBER[i]#./}"
+    if restore_snapshot "$SNAPSHOT_DIR/file-$i"; then
+      status=已回滚
+      rollback_result 成功 "文件 /${path%/}" "已还原原有内容并清理新增条目"
+    else
+      status=回滚异常
+      rollback_result 失败 "文件 /${path%/}" "请检查 file-$i 备份及目标目录"
+    fi
+    if [[ -n "${FILE_RESULT[i]:-}" ]]; then
+      index=$((FILE_RESULT[i] - 1))
+      RESTORE_RESULTS[index]="[$status] 文件 /${path%/} — 见回滚结果"
+      RESTORE_OK=$((RESTORE_OK - 1))
+    fi
+    FILE_STATUS[i]=rolled
   done
+}
+
+prepare_files() {
+  local archive="$1" member path group base i
+  local roots="$TEMP_DIR/file-roots" contents="$TEMP_DIR/file-list"
+  # Split broad includes at policy boundaries before snapshotting any files.
+  if ! list_archive "$archive" >"$contents" || ! awk '
+    {
+      path=$0; sub(/^\.\//,"",path); sub(/\/$/,"",path)
+      if (!length(path) || path=="." || path=="etc" || path=="etc/fstab" || path ~ /^\.system-migrate(\/|$)/) next
+      if (path=="var" || path=="var/lib" || path=="var/lib/dbus") next
+      # Process keys separately even when the archive contains their parent.
+      if (path ~ /\/\.ssh\/authorized_keys$/) {
+        if (!seen[path]++) print $0
+        next
+      }
+      parent=path
+      while (sub(/\/[^\/]*$/, "", parent)) if (seen[parent]) next
+      if (!seen[path]++) print $0
+    }
+  ' "$contents" >"$roots"; then
+    record_result 失败 "文件" "无法读取归档目录"
+    FAILED_CONFIGS=" nginx cron tinyproxy firewalld "
+    return 0
+  fi
+  if [[ ! -s "$roots" ]]; then
+    record_result 跳过 "文件" "没有普通文件"
+    return 0
+  fi
+  while IFS= read -r member; do
+    path="${member#./}"
+    path="${path%/}"
+    case "$path" in
+      etc/machine-id|var/lib/dbus/machine-id)
+        record_result 跳过 "文件 /$path" "保留目标机身份"
+        continue ;;
+      var/lib/*)
+        local data="${path#var/lib/}"
+        data="${data%%/*}"
+        case "$data" in
+          mysql|postgresql|redis|docker|containerd|mongodb|rabbitmq)
+            if ! allow_item "$data"; then
+              record_result 跳过 "文件 /$path" "${HOST_MATCH}，未放行该服务原始数据"
+              continue
+            fi ;;
+        esac ;;
+    esac
+    FILE_COUNT=$((FILE_COUNT + 1))
+    i=$FILE_COUNT
+    base="$SNAPSHOT_DIR/file-$i"
+    case "$path" in
+      etc/nginx|etc/nginx/*) group=nginx ;;
+      etc/tinyproxy|etc/tinyproxy/*) group=tinyproxy ;;
+      etc/firewalld|etc/firewalld/*) group=firewalld; FIREWALL_FILES=true ;;
+      etc/crontab|etc/cron.*) group=cron ;;
+      *) group="file-$i" ;;
+    esac
+    FILE_MEMBER[i]="$member"
+    FILE_GROUP[i]="$group"
+    FILE_STATUS[i]=ready
+    if ! ROOT_PATH="$path" awk '
+      { sub(/^\.\//,""); sub(/\/$/,"") }
+      /\/\.ssh\/authorized_keys$/ && $0!=ENVIRON["ROOT_PATH"] { next }
+      $0==ENVIRON["ROOT_PATH"] || index($0,ENVIRON["ROOT_PATH"] "/")==1 { print }
+    ' "$contents" >"$base.paths" || [[ ! -s "$base.paths" ]] || ! snapshot_paths "$base"; then
+      FILE_STATUS[i]=blocked
+      FAILED_CONFIGS+=" $group "
+      record_result 失败 "备份 /$path" "无法安全保存目标路径，未覆盖"
+    fi
+  done <"$roots"
+}
+
+prepare_crontabs() {
+  local file user base err="$TEMP_DIR/crontab.err"
+  for file in "$1"/*; do
+    [[ -f "$file" ]] || continue
+    user="${file##*/}"
+    id -- "$user" >/dev/null 2>&1 || continue
+    base="$SNAPSHOT_DIR/crontabs/$user"
+    if ! command -v crontab >/dev/null; then
+      if [[ ! -e "${TARGET_ROOT%/}/var/spool/cron/crontabs/$user" ]] && : >"$base.absent"; then
+        continue
+      fi
+    elif LC_ALL=C crontab -u "$user" -l >"$base.tmp" 2>"$err"; then
+      if mv -- "$base.tmp" "$base.saved"; then continue; fi
+    elif grep -Fxq "no crontab for $user" "$err" && : >"$base.absent"; then
+      continue
+    fi
+    record_result 失败 "备份 crontab $user" "无法确定原任务，保留目标配置"
+  done
+}
+
+rollback_crontab() {
+  local user="$1" base="$SNAPSHOT_DIR/crontabs/$1" err="$TEMP_DIR/crontab.err"
+  if [[ -f "$base.saved" ]]; then
+    crontab -u "$user" "$base.saved" || return
+    crontab -u "$user" -l | cmp -s - "$base.saved"
+  elif [[ -f "$base.absent" ]]; then
+    if LC_ALL=C crontab -u "$user" -l >/dev/null 2>"$err"; then
+      crontab -u "$user" -r || return
+      if LC_ALL=C crontab -u "$user" -l >/dev/null 2>"$err"; then return 1; fi
+    fi
+    grep -Fxq "no crontab for $user" "$err"
+  else
+    return 1
+  fi
+}
+
+prepare_services() {
+  local package unit active enabled
+  while IFS= read -r package; do
+    if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then continue; fi
+    unit="$package.service"
+    active="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+    case "$active" in
+      active|inactive|failed) ;;
+      *) active=unknown ;;
+    esac
+    case "$enabled" in
+      enabled|enabled-runtime|disabled|static|masked|masked-runtime|indirect|alias|generated|transient|linked|linked-runtime) ;;
+      *) enabled=unknown ;;
+    esac
+    if [[ "$active" == unknown || "$enabled" == unknown ]]; then
+      if [[ "$(systemctl show -p LoadState --value "$unit" 2>/dev/null || true)" == not-found ]]; then
+        active=inactive
+        enabled=disabled
+      else
+        record_result 失败 "备份 $unit" "无法确定原运行或自启状态"
+        FAILED_CONFIGS+=" $package "
+        continue
+      fi
+    fi
+    if ! printf '%s\n%s\n' "$active" "$enabled" >"$SNAPSHOT_DIR/$unit.state"; then
+      record_result 失败 "备份 $unit" "保存状态失败"
+      FAILED_CONFIGS+=" $package "
+    fi
+  done <"$1"
+}
+
+rollback_unit() {
+  local unit="$1" active enabled current rc=0
+  { read -r active && read -r enabled; } <"$SNAPSHOT_DIR/$unit.state" || return 1
+  current="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+  if [[ "$current" != "$enabled" ]]; then
+    case "$enabled" in
+      enabled) systemctl enable "$unit" || rc=1 ;;
+      enabled-runtime) systemctl --runtime enable "$unit" || rc=1 ;;
+      disabled) systemctl disable "$unit" || rc=1 ;;
+      *) rc=1 ;;
+    esac
+    [[ "$(systemctl is-enabled "$unit" 2>/dev/null || true)" == "$enabled" ]] || rc=1
+  fi
+  if [[ "$active" == active ]]; then
+    validate_service_config "${unit%.service}" || return 1
+    systemctl reload-or-restart "$unit" || return 1
+    systemctl is-active --quiet "$unit" || rc=1
+  else
+    if systemctl is-active --quiet "$unit"; then
+      systemctl stop "$unit" || rc=1
+    fi
+    current="$(systemctl is-active "$unit" 2>/dev/null || true)"
+    [[ "$current" == inactive || "$current" == failed ]] || rc=1
+  fi
+  return "$rc"
+}
+
+rollback_service() {
+  local package="$1" unit="$1.service" before="$ROLLBACK_FAILED"
+  rollback_files "$package"
+  if [[ "$before" != "$ROLLBACK_FAILED" ]]; then
+    rollback_result 失败 "$unit" "文件回滚不完整，未重新加载服务"
+  elif rollback_unit "$unit"; then
+    rollback_result 成功 "$unit" "已恢复原运行及自启状态"
+  else
+    rollback_result 失败 "$unit" "原配置校验或服务状态恢复失败"
+  fi
+}
+
+
+record_result() {
+  local status="$1" item="$2" reason="$3"
+  case "$status" in
+    成功) RESTORE_OK=$((RESTORE_OK + 1)) ;;
+    失败) RESTORE_FAILED=$((RESTORE_FAILED + 1)); warn "$item 失败，$reason" ;;
+    跳过) RESTORE_SKIPPED=$((RESTORE_SKIPPED + 1)); warn "$item 跳过，$reason" ;;
+  esac
+  RESTORE_RESULTS+=("[$status] $item — $reason")
+}
+
+restore_summary() {
+  printf '\n--- 恢复结果 ---\n'
+  printf '%s\n' "${RESTORE_RESULTS[@]}"
+  printf '成功 %d 项，失败 %d 项，跳过 %d 项\n' "$RESTORE_OK" "$RESTORE_FAILED" "$RESTORE_SKIPPED"
+  printf '\n--- 回滚结果 ---\n'
+  if (( ROLLBACK_OK + ROLLBACK_FAILED )); then
+    printf '%s\n' "${ROLLBACK_RESULTS[@]}"
+  fi
+  printf '回滚成功 %d 项，回滚失败 %d 项\n目标机备份目录 %s\n' "$ROLLBACK_OK" "$ROLLBACK_FAILED" "$SNAPSHOT_DIR"
+  if (( RESTORE_FAILED || ROLLBACK_FAILED )); then
+    warn "存在失败项，请核查回滚结果。APT 软件包及安装脚本副作用不会自动撤销"
+    exit 2
+  fi
+}
+
+# Capture a short diagnostic without storing command arguments in the report.
+run_item() {
+  local item="$1" action="$2" rc detail errors="$TEMP_DIR/item.stderr"
+  shift 2
+  if "$@" 2>"$errors"; then
+    cat "$errors" >&2
+    record_result 成功 "$item" "${action}完成"
+  else
+    rc=$?
+    cat "$errors" >&2
+    detail="$(awk 'NF {print substr($0,1,200); exit}' "$errors")"
+    record_result 失败 "$item" "${action}失败（退出码 ${rc}）${detail:+，$detail}"
+    return 1
+  fi
 }
 
 package_is_installed() {
@@ -501,62 +908,115 @@ package_is_installed() {
   [[ "$status" == installed ]]
 }
 
+prepare_apt() {
+  command -v apt-get >/dev/null || { warn "缺少 apt-get"; return 1; }
+  if [[ -e "$APT_SERVICE_POLICY" || -L "$APT_SERVICE_POLICY" ]]; then
+    warn "已有 ${APT_SERVICE_POLICY}，保留目标机策略"
+    return 1
+  fi
+  DEBIAN_FRONTEND=noninteractive apt-get -o APT::Update::Error-Mode=any update || return
+  SERVICE_POLICY_TEMP="$(mktemp "${APT_SERVICE_POLICY%/*}/.system-migrate-policy.XXXXXXXX")" || return
+  printf '#!/bin/sh\nexit 101\n' >"$SERVICE_POLICY_TEMP" || return
+  chmod 0755 "$SERVICE_POLICY_TEMP" || return
+  ln -T -- "$SERVICE_POLICY_TEMP" "$APT_SERVICE_POLICY"
+}
+
 install_missing_services() {
-  local reconcile_services="$1" package unit state
-  shift
-  local skipped_file="${TEMP_DIR}/apt-skipped-packages.txt"
+  local reconcile="$1" package unit state diagnostics rc i
+  local -a disable_args
+  local keep_firewall=false
   local -a missing=()
+  shift
   for package in "$@"; do
-    if ! package_is_installed "$package"; then
+    if [[ "$FAILED_CONFIGS" == *" $package "* ]]; then
+      record_result 跳过 "软件包 $package" "目标配置备份不完整"
+    elif ! command -v dpkg-query >/dev/null; then
+      record_result 失败 "软件包 $package" "缺少 dpkg-query"
+    elif package_is_installed "$package"; then
+      record_result 跳过 "软件包 $package" "目标机已安装"
+    else
       missing+=("$package")
     fi
   done
   [[ ${missing[0]+set} ]] || return 0
-  require_command apt-get
-  [[ ! -e "$APT_SERVICE_POLICY" && ! -L "$APT_SERVICE_POLICY" ]] \
-    || die "已存在 ${APT_SERVICE_POLICY}。请先按目标机策略安装所需服务，再用 --skip-packages 恢复。"
-
-  log "更新 APT 索引"
-  DEBIAN_FRONTEND=noninteractive apt-get -o APT::Update::Error-Mode=any update
-
-  # Ubuntu package hooks use policy-rc.d to check whether a service may start.
-  # Publish the executable atomically without overwriting an administrator's policy.
-  SERVICE_POLICY_TEMP="$(mktemp "${APT_SERVICE_POLICY%/*}/.system-migrate-policy.XXXXXXXX")"
-  printf '#!/bin/sh\nexit 101\n' >"$SERVICE_POLICY_TEMP"
-  chmod 0755 "$SERVICE_POLICY_TEMP"
-  ln -T -- "$SERVICE_POLICY_TEMP" "$APT_SERVICE_POLICY" || die "无法创建临时 APT 服务策略"
-  install_apt_batch "$skipped_file" "${missing[@]}"
-  remove_service_policy
-
-  # Maintainer scripts can create boot links independently of policy-rc.d.
-  # Clear the new defaults until the restored configuration has been checked.
-  if ${reconcile_services}; then
+  if ! run_item "APT" "更新索引并设置临时服务策略" prepare_apt; then
+    remove_service_policy
     for package in "${missing[@]}"; do
-      package_is_installed "$package" || continue
+      record_result 跳过 "软件包 $package" "APT 准备失败"
+    done
+    return 0
+  fi
+
+  for package in "${missing[@]}"; do
+    # Only clear an APT-created boot link. Never disable a pre-existing unit.
+    if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then
+      if systemctl cat firewalld.service >/dev/null 2>&1; then keep_firewall=true; fi
+    fi
+    if diagnostics="$(trap - ERR; LC_ALL=C apt-get -s install --no-install-recommends "$package" 2>&1)"; then
+      # Maintainer scripts may write configuration even if installation fails.
+      for ((i=1; i<=FILE_COUNT; i++)); do
+        if [[ "${FILE_GROUP[i]}" == "$package" && "${FILE_STATUS[i]}" == ready ]]; then
+          FILE_STATUS[i]=pending
+        fi
+      done
+      if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 run_item "软件包 $package" "安装" \
+          apt-get install -y --no-install-recommends "$package"; then
+        FAILED_INSTALLS+=" $package "
+        rollback_files "$package"
+        continue
+      fi
+    else
+      rc=$?
+      if grep -Fxq -e "E: Unable to locate package $package" \
+          -e "E: Package '$package' has no installation candidate" <<<"$diagnostics"; then
+        record_result 跳过 "软件包 $package" "目标 APT 无可安装版本"
+      else
+        printf '%s\n' "$diagnostics" >&2
+        FAILED_INSTALLS+=" $package "
+        record_result 失败 "软件包 $package" "APT 预演失败（退出码 ${rc}），${diagnostics##*$'\n'}"
+      fi
+      continue
+    fi
+    # Prevent boot activation before configuration validation.
+    if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL && $keep_firewall; then continue; fi
+    if $reconcile || { [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; }; then
       unit="${package}.service"
       state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
       case "$state" in
-        enabled) systemctl disable "$unit" ;;
-        enabled-runtime) systemctl --runtime disable "$unit" ;;
+        enabled) disable_args=(disable) ;;
+        enabled-runtime) disable_args=(--runtime disable) ;;
+        *) continue ;;
       esac
-    done
-  fi
-
-  if [[ -s "$skipped_file" ]]; then
-    warn "以下 APT 包在目标系统无可安装版本，已跳过："
-    LC_ALL=C sort -u "$skipped_file" >&2
-  fi
+      if ! run_item "$unit" "临时禁用自启" systemctl "${disable_args[@]}" "$unit"; then
+        FAILED_CONFIGS+=" $package "
+        if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then
+          rollback_files "$package"
+        else
+          rollback_service "$package"
+        fi
+      fi
+    fi
+  done
+  remove_service_policy
 }
 
 restore_files() {
-  local archive="$1" selected="$2" package
+  local archive="$1" selected="$2" package member path group i
+  local -a member_args
   log "还原文件到 /（保留权限、ACL、扩展属性与数字 UID/GID）"
   local -a extract_args=(
     --extract --preserve-permissions --numeric-owner --acls --xattrs
-    -C /
+    -C "$TARGET_ROOT"
+    --exclude='etc/fstab' --exclude='./etc/fstab'
+    --exclude='*/.ssh/authorized_keys'
+    --exclude='etc/machine-id' --exclude='var/lib/dbus/machine-id'
     --exclude='.system-migrate' --exclude='.system-migrate/*'
     --exclude='./.system-migrate' --exclude='./.system-migrate/*'
   )
+  if $FIREWALL_MANUAL; then
+    extract_args+=(--exclude='etc/systemd/system/*firewalld.service'
+                   --exclude='etc/systemd/system/dbus-org.fedoraproject.FirewallD1.service')
+  fi
   # Older archives include systemd's boot links. Reconcile the selected
   # services after validation instead of restoring their links with tar.
   while IFS= read -r package; do
@@ -565,36 +1025,255 @@ restore_files() {
       --exclude="etc/systemd/system/*.requires/${package}.service"
     )
   done <"$selected"
-  case "$(archive_type "${archive}")" in
-    tar)    tar "${extract_args[@]}" --file "${archive}" ;;
-    tar.gz) tar "${extract_args[@]}" --gzip --file "${archive}" ;;
-    zip)    unzip -p "${archive}" | tar "${extract_args[@]}" --file - ;;
-  esac
-}
-
-restore_crontabs() {
-  local cron_dir="$1" cron_file user
-  [[ -d "${cron_dir}" ]] || return 0
-  command -v crontab >/dev/null 2>&1 || { warn "目标系统没有 crontab 命令，跳过用户定时任务"; return 0; }
-  for cron_file in "${cron_dir}"/*; do
-    [[ -f "${cron_file}" ]] || continue
-    user="${cron_file##*/}"
-    if id "${user}" >/dev/null 2>&1; then
-      crontab -u "${user}" "${cron_file}"
-      log "已恢复用户 crontab：${user}"
+  for ((i=1; i<=FILE_COUNT; i++)); do
+    member="${FILE_MEMBER[i]}"
+    group="${FILE_GROUP[i]}"
+    path="${member#./}"
+    path="${path%/}"
+    if [[ "$FAILED_CONFIGS" == *" $group "* || "$FAILED_INSTALLS" == *" $group "* ]]; then
+      record_result 跳过 "文件 /$path" "关联备份、安装或配置恢复失败"
+      continue
+    fi
+    if [[ "$path" == */.ssh/authorized_keys ]]; then
+      # No live write occurs until the final rename. On failure do not replace
+      # the target with a potentially stale snapshot.
+      if ! run_item "文件 /$path" "合并授权公钥" restore_authorized_keys "$archive" "$member"; then
+        if [[ -n "$KEYS_TEMP" ]]; then
+          rm -f -- "$KEYS_TEMP"
+          KEYS_TEMP=""
+        fi
+        record_result 跳过 "/$path 回滚" "未提交合并，原授权未被覆盖"
+      fi
+      continue
+    fi
+    member_args=("${extract_args[@]}")
+    # GNU tar would otherwise replace the target SSH directory's owner and
+    # mode, even when authorized_keys itself is excluded.
+    if grep -Eq '/\.ssh$' "$SNAPSHOT_DIR/file-$i.paths" && [[ "$(tar --version)" == *"GNU tar"* ]]; then
+      member_args+=(--no-overwrite-dir)
+    fi
+    FILE_STATUS[i]=pending
+    if run_item "文件 /$path" "解压" extract_member "$archive" "$member" "${member_args[@]}"; then
+      FILE_RESULT[i]=${#RESTORE_RESULTS[@]}
     else
-      warn "目标系统不存在用户 ${user}，跳过其 crontab"
+      FAILED_CONFIGS+=" $group "
+      rollback_files "$group"
     fi
   done
 }
 
+extract_member() {
+  local archive="$1" member="$2"
+  shift 2
+  case "$archive" in
+    *.zip) unzip -p "$archive" | tar "$@" --file - -- "$member" ;;
+    *) tar "$@" --file "$archive" -- "$member" ;;
+  esac
+}
+
+# Parse the optional options field without interpreting quoted commands. Keep
+# distinct local restrictions, but never add a second grant for a known key.
+merge_key_lines() {
+  LC_ALL=C awk '
+    function keytype(s) { return s ~ /^(ssh-|ecdsa-|sk-|rsa-sha2-)[A-Za-z0-9@._+-]+$/ }
+    {
+      sub(/\r$/, "")
+      line=$0
+      sub(/^[ \t]+/, "", line)
+      if (line=="" || line ~ /^#/) { if (!incoming) print; next }
+      options=""
+      if (!keytype($1)) {
+        if (!match(line, /^([^" \t]|"([^"\\]|\\.)*")+/)) {
+          if (!incoming) print
+          next
+        }
+        options=substr(line,1,RLENGTH)
+        line=substr(line,RLENGTH+1)
+        sub(/^[ \t]+/, "", line)
+      }
+      split(line, fields, /[ \t]+/)
+      if (!keytype(fields[1]) || fields[2] !~ /^[A-Za-z0-9+\/]+=*$/) {
+        if (!incoming) print
+        else invalid++
+        next
+      }
+      key=fields[1] SUBSEP fields[2]
+      if (incoming && (key in known)) next
+      known[key]=1
+      if (!seen[options SUBSEP key]++) print
+    }
+    END { if (invalid) print "忽略无法识别的备份公钥行数 " invalid > "/dev/stderr" }
+  ' "$1" incoming=1 "$2"
+}
+
+restore_authorized_keys() {
+  local archive="$1" member="$2" target="${TARGET_ROOT%/}/${2#./}"
+  local dir="${target%/*}" old="$TEMP_DIR/keys.original" incoming="$TEMP_DIR/keys.incoming"
+  local reference owner mode existed=false
+  if [[ -L "$dir" || -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+    warn "授权文件或目录路径异常，保留目标机原授权"
+    return 1
+  fi
+  read_archive_file "$archive" "$member" >"$incoming" || return
+  if [[ -f "$target" ]]; then
+    existed=true
+    cp -- "$target" "$old" || return
+    reference="$target"
+  else
+    : >"$old" || return
+    reference="$dir"
+    if [[ ! -d "$dir" ]]; then
+      mkdir -m 700 -- "$dir" || return
+      reference="${dir%/*}"
+    fi
+  fi
+  owner="$(stat -c '%u:%g:%a' "$reference" 2>/dev/null || stat -f '%u:%g:%Lp' "$reference")" || return
+  mode="${owner##*:}"
+  owner="${owner%:*}"
+  if [[ "$reference" == "${dir%/*}" ]]; then
+    chown "$owner" "$dir" || return
+  fi
+  KEYS_TEMP="$(mktemp "$dir/.authorized_keys.XXXXXXXX")" || return
+  merge_key_lines "$old" "$incoming" >"$KEYS_TEMP" || return
+  if $existed; then
+    if [[ -L "$target" ]] || ! cmp -s "$target" "$old"; then
+      warn "合并期间授权文件发生变化，保留目标机当前文件"
+      return 1
+    fi
+    if [[ "$mode" == 600 ]] && cmp -s "$KEYS_TEMP" "$old"; then
+      rm -f -- "$KEYS_TEMP" || return
+      KEYS_TEMP=""
+      return 0
+    fi
+  elif [[ -e "$target" || -L "$target" ]]; then
+    warn "合并期间出现新的授权文件，保留目标机当前文件"
+    return 1
+  fi
+  chmod 0600 "$KEYS_TEMP" || return
+  chown "$owner" "$KEYS_TEMP" || return
+  mv -f -- "$KEYS_TEMP" "$target" || return
+  KEYS_TEMP=""
+}
+
+read_archive_file() {
+  local archive="$1" member="$2"
+  case "$archive" in
+    *.zip) unzip -p "$archive" | tar -xOf - -- "$member" ;;
+    *) tar -xOf "$archive" -- "$member" ;;
+  esac
+}
+
+append_mount() {
+  local target="$1" line="$2"
+  FSTAB_TEMP="$(mktemp "${target}.system-migrate.XXXXXXXX")" || return
+  cp -p -- "$target" "$FSTAB_TEMP" || return
+  printf '\n%s\n' "$line" >>"$FSTAB_TEMP" || return
+  findmnt --verify --tab-file "$FSTAB_TEMP" || return
+  mv -f -- "$FSTAB_TEMP" "$target" || return
+  FSTAB_TEMP=""
+}
+
+restore_fstab() {
+  local archive="$1" target="${TARGET_ROOT%/}/etc/fstab" source="${TEMP_DIR}/source.fstab"
+  local member line spec mountpoint type options rest uuid device item found=false
+  if [[ ! -f "$target" || -L "$target" ]] || ! command -v blkid >/dev/null ||
+     ! command -v findmnt >/dev/null; then
+    record_result 失败 fstab "目标 fstab 不是普通文件或缺少 blkid/findmnt"
+    return 0
+  fi
+  if ! member="$(list_archive "$archive" | awk '/^(\.\/)?etc\/fstab$/ { print }')"; then
+    record_result 失败 fstab "读取归档目录失败"
+    return 0
+  fi
+  if [[ "$member" != etc/fstab && "$member" != ./etc/fstab ]]; then
+    record_result 跳过 fstab "备份中缺少唯一的 etc/fstab"
+    return 0
+  fi
+  if ! read_archive_file "$archive" "$member" >"$source"; then
+    record_result 失败 fstab "提取源配置失败"
+    return 0
+  fi
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    IFS=$' \t' read -r spec mountpoint type options rest <<<"$line"
+    [[ -n "$spec" && "$spec" != \#* ]] || continue
+    found=true
+    item="fstab ${mountpoint:-未知挂载点}"
+    if [[ ! "$spec" =~ ^UUID=([[:alnum:]-]+)$ ]]; then
+      record_result 跳过 "$item" "仅合并 UUID 数据盘"
+      continue
+    fi
+    uuid="${BASH_REMATCH[1]}"
+    if [[ "$type" == swap || "$mountpoint" != /* || -z "$type" || -z "$options" ]]; then
+      record_result 跳过 "$item" "交换分区或条目不完整"
+      continue
+    fi
+    case "$mountpoint" in
+      /|/boot|/boot/*|/efi|/efi/*|/usr|/usr/*|/var|/var/*|/etc|/etc/*|/home|/home/*|/root|/root/*|\
+      /bin|/sbin|/lib*|/opt|/tmp|/tmp/*|/dev|/dev/*|/run|/run/*|/sys|/sys/*|/proc|/proc/*)
+        record_result 跳过 "$item" "保护目标机系统目录"
+        continue ;;
+    esac
+    if ! device="$(trap - ERR; blkid -U "$uuid" 2>/dev/null)" || [[ -z "$device" ]]; then
+      record_result 跳过 "$item" "目标机找不到 UUID=$uuid"
+      continue
+    fi
+    if [[ ! -d "$mountpoint" || "$(readlink -f -- "$mountpoint")" != "$mountpoint" ]]; then
+      record_result 跳过 "$item" "挂载目录不存在或路径不规范"
+      continue
+    fi
+    if awk -v s="$spec" -v m="$mountpoint" '
+      !/^[[:space:]]*#/ && (tolower($1)==tolower(s) || $2==m) { found=1 }
+      END { exit !found }
+    ' "$target" || findmnt -sn -e -S "$device" >/dev/null ||
+       findmnt -rn -S "$device" >/dev/null || findmnt -rn -M "$mountpoint" >/dev/null; then
+      record_result 跳过 "$item" "目标机已配置或使用 $device 或 $mountpoint"
+      continue
+    fi
+    if ! run_item "$item" "校验并合并（不挂载）" append_mount "$target" "$line"; then
+      record_result 跳过 "$item 回滚" "未提交候选配置，原挂载项未改变"
+      if [[ -n "$FSTAB_TEMP" ]]; then
+        rm -f -- "$FSTAB_TEMP"
+        FSTAB_TEMP=""
+      fi
+    fi
+  done <"$source"
+  if ! $found; then
+    record_result 跳过 fstab "备份中没有挂载项"
+  fi
+}
+
+restore_crontabs() {
+  local cron_dir="$1" cron_file user found=false
+  for cron_file in "$cron_dir"/*; do
+    [[ -f "$cron_file" ]] || continue
+    found=true
+    user="${cron_file##*/}"
+    if ! command -v crontab >/dev/null; then
+      record_result 跳过 "crontab $user" "目标机没有 crontab 命令"
+    elif ! id -- "$user" >/dev/null 2>&1; then
+      record_result 跳过 "crontab $user" "目标用户不存在"
+    elif [[ ! -f "$SNAPSHOT_DIR/crontabs/$user.saved" && ! -f "$SNAPSHOT_DIR/crontabs/$user.absent" ]]; then
+      record_result 跳过 "crontab $user" "缺少可靠的原任务备份"
+    elif ! run_item "crontab $user" "导入" crontab -u "$user" "$cron_file"; then
+      if rollback_crontab "$user"; then
+        rollback_result 成功 "crontab $user" "已恢复原任务"
+      else
+        rollback_result 失败 "crontab $user" "无法还原原任务"
+      fi
+    fi
+  done
+  if ! $found; then
+    record_result 跳过 "用户 crontab" "备份中没有用户定时任务"
+  fi
+}
+
 validate_cron_config() {
-  local config="/etc/crontab" scratch="${TEMP_DIR}/system-crontab.check"
+  local config="${TARGET_ROOT%/}/etc/crontab" scratch="${TEMP_DIR}/system-crontab.check"
   local users="${TEMP_DIR}/system-crontab.users" user help
   [[ -e "$config" ]] || return 0
-  require_command crontab
+  command -v crontab >/dev/null || { warn "缺少 crontab 命令"; return 1; }
   # Convert system entries to user format for the native syntax check.
-  : >"$users"
+  : >"$users" || return
   awk -v users="$users" '
     /^[[:space:]]*(#|$)/ || /^[[:space:]]*[[:alnum:]_]+[[:space:]]*=/ { print; next }
     {
@@ -607,9 +1286,9 @@ validate_cron_config() {
       for (i = 1; i <= fields; i++) printf "%s ", $i
       print "/bin/true"
     }
-  ' "$config" >"$scratch"
+  ' "$config" >"$scratch" || return
   while IFS= read -r user; do
-    id -- "$user" >/dev/null 2>&1 || die "$config 引用了目标机不存在的用户：$user"
+    id -- "$user" >/dev/null 2>&1 || { warn "$config 引用了目标机不存在的用户：$user"; return 1; }
   done <"$users"
   help="$(LC_ALL=C crontab -h 2>&1 || true)"
   if [[ "$help" == *'[-n]'* ]]; then
@@ -619,84 +1298,140 @@ validate_cron_config() {
   fi
 }
 
-validate_service_configs() {
-  local selected="$1" validated="$2" package unit
-  : >"$validated"
-  while IFS= read -r package; do
-    unit="${package}.service"
-    if ! systemctl cat "$unit" >/dev/null 2>&1; then
-      warn "目标机没有 ${unit}，跳过配置校验和状态恢复"
-      continue
+validate_service_config() {
+  case "$1" in
+    nginx) nginx -t ;;
+    firewalld) firewall-offline-cmd --check-config ;;
+    cron) validate_cron_config ;;
+    tinyproxy)
+      if ! awk '
+        tolower($1) == "port" {
+          if (NF != 2 || $2 !~ /^[0-9]+$/ || $2 < 1 || $2 > 65535) bad = 1
+          found = 1
+        }
+        END { exit (bad || !found) }
+      ' "${TARGET_ROOT%/}/etc/tinyproxy/tinyproxy.conf"; then
+        warn "Tinyproxy 配置不可读或 Port 无效"
+        return 1
+      fi
+      warn "Tinyproxy 已检查配置文件和 Port，完整语法由守护进程启动时校验"
+      ;;
+  esac
+}
+
+restore_running_state() {
+  local unit="$1" running="$2" reload="$3" rc
+  if grep -Fxq -- "$unit" "$running"; then
+    if $reload && systemctl is-active --quiet "$unit"; then
+      systemctl reload-or-restart "$unit" || return
+    else
+      systemctl start "$unit" || return
     fi
-    log "校验 $unit 的配置"
-    case "$package" in
-      nginx) nginx -t ;;
-      firewalld) firewall-offline-cmd --check-config ;;
-      cron) validate_cron_config ;;
-      tinyproxy)
-        # The Ubuntu build has no offline test mode. Never launch a listener here.
-        if ! awk '
-          tolower($1) == "port" {
-            if (NF != 2 || $2 !~ /^[0-9]+$/ || $2 < 1 || $2 > 65535) bad = 1
-            found = 1
-          }
-          END { exit (bad || !found) }
-        ' /etc/tinyproxy/tinyproxy.conf; then
-          die "Tinyproxy 配置不可读或 Port 无效"
-        fi
-        warn "Tinyproxy 已检查配置文件和 Port，完整语法由守护进程启动时校验"
-        ;;
+    systemctl is-active --quiet "$unit" || { warn "$unit 未进入运行状态"; return 1; }
+  else
+    rc=$?
+    [[ $rc == 1 ]] || return "$rc"
+    if systemctl is-active --quiet "$unit"; then
+      systemctl stop "$unit" || return
+    fi
+  fi
+}
+
+restore_enabled_state() {
+  local unit="$1" enabled="$2" state rc
+  if grep -Fxq -- "$unit" "$enabled"; then
+    systemctl enable "$unit"
+  else
+    rc=$?
+    [[ $rc == 1 ]] || return "$rc"
+    state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
+    case "$state" in
+      enabled) systemctl disable "$unit" ;;
+      enabled-runtime) systemctl --runtime disable "$unit" ;;
+      disabled|static|masked|indirect|alias|generated|transient|linked|linked-runtime|masked-runtime) ;;
+      *) warn "无法确认 $unit 的自启状态"; return 1 ;;
     esac
-    printf '%s\n' "$unit" >>"$validated"
-  done <"$selected"
+  fi
+}
+
+check_manual_firewall() {
+  # Also handle old archives with config files but no package inventory.
+  if $FIREWALL_FILES && [[ "$FAILED_CONFIGS $FAILED_INSTALLS" != *" firewalld "* ]]; then
+    if command -v firewall-offline-cmd >/dev/null; then
+      run_item "firewalld.service 配置" "离线校验" validate_service_config firewalld || rollback_files firewalld
+    else
+      record_result 跳过 "firewalld.service 配置校验" "缺少 firewall-offline-cmd，启用前请人工核查"
+    fi
+  fi
+  record_result 跳过 "firewalld.service 状态" "${HOST_MATCH}，主机或网卡未确认一致，请核对规则后人工开启"
 }
 
 restore_services() {
-  local validated="$1" service_dir="$2" reload_configs="$3" unit state
-  [[ -s "$validated" ]] || return 0
-  if [[ ! -f "$service_dir/enabled-services.txt" ]]; then
-    warn "备份缺少源机服务启用状态，保留目标机的启用状态"
+  local selected="$1" service_dir="$2" reload="$3" package unit ready=true index
+  local running="$service_dir/running-services.txt" enabled="$service_dir/enabled-services.txt"
+  if ! $FIREWALL_MANUAL || grep -Fvxq firewalld "$selected"; then
+    run_item systemd "重新加载单元" systemctl daemon-reload || ready=false
   fi
-  if [[ ! -f "$service_dir/running-services.txt" ]]; then
-    warn "备份缺少源机服务运行状态，保留目标机的运行状态"
-  fi
-  while IFS= read -r unit; do
-    if [[ -f "$service_dir/running-services.txt" ]]; then
-      if grep -Fxq -- "$unit" "$service_dir/running-services.txt"; then
-        if ${reload_configs} && systemctl is-active --quiet "$unit"; then
-          systemctl reload-or-restart "$unit"
-        else
-          systemctl start "$unit"
-        fi
-        systemctl is-active --quiet "$unit" || die "$unit 未进入运行状态"
-      elif systemctl is-active --quiet "$unit"; then
-        systemctl stop "$unit"
+  while IFS= read -r package; do
+    unit="${package}.service"
+    if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then continue; fi
+    if ! $ready; then
+      record_result 跳过 "$unit" "systemd 重新加载失败"
+      rollback_files "$package"
+    elif [[ "$FAILED_INSTALLS" == *" $package "* ]]; then
+      record_result 跳过 "$unit" "软件包安装失败"
+    elif [[ "$FAILED_CONFIGS" == *" $package "* ]]; then
+      record_result 跳过 "$unit" "关联配置备份、解压或服务准备失败"
+    elif ! systemctl cat "$unit" >/dev/null 2>&1; then
+      record_result 跳过 "$unit" "目标机没有可读取的服务单元"
+    elif ! run_item "$unit 配置" "校验" validate_service_config "$package"; then
+      record_result 跳过 "$unit 状态" "配置校验失败"
+      rollback_files "$package"
+    else
+      if [[ ! -f "$running" ]]; then
+        record_result 跳过 "$unit 运行状态" "缺少源机运行状态清单"
+      elif ! run_item "$unit 运行状态" "恢复" restore_running_state "$unit" "$running" "$reload"; then
+        rollback_service "$package"
+        record_result 跳过 "$unit 自启" "运行状态恢复失败"
+        continue
       fi
-    fi
-    if [[ -f "$service_dir/enabled-services.txt" ]]; then
-      if grep -Fxq -- "$unit" "$service_dir/enabled-services.txt"; then
-        systemctl enable "$unit"
+      if [[ ! -f "$enabled" ]]; then
+        record_result 跳过 "$unit 自启" "缺少源机自启清单"
       else
-        state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
-        case "$state" in
-          enabled) systemctl disable "$unit" ;;
-          enabled-runtime) systemctl --runtime disable "$unit" ;;
-        esac
+        index=$((${#RESTORE_RESULTS[@]} - 1))
+        if ! run_item "$unit 自启" "恢复" restore_enabled_state "$unit" "$enabled"; then
+          if [[ -f "$running" ]]; then
+            RESTORE_RESULTS[index]="[已尝试回滚] $unit 运行状态 — 见回滚结果"
+            RESTORE_OK=$((RESTORE_OK - 1))
+          fi
+          rollback_service "$package"
+        fi
       fi
     fi
-  done <"$validated"
+  done <"$selected"
 }
 
 restore_main() {
   local archive=""
-  local do_packages=true do_files=true do_crontabs=true do_services=true
-  local meta_dir selected validated package
+  local fingerprint_mode=auto
+  local do_packages=true do_files=true do_crontabs=true do_services=true do_fstab=false
+  local meta_dir selected package no_services="源机未安装可迁移服务"
   local -a packages=()
   while (($#)); do
     case "$1" in
       -a|--archive) [[ $# -ge 2 ]] || die "$1 缺少参数"; archive="$2"; shift 2 ;;
       --skip-packages) do_packages=false; shift ;;
       --skip-files) do_files=false; shift ;;
+      --restore-fstab) do_fstab=true; shift ;;
+      --fingerprint-mode)
+        case "${2:-}" in auto|strict) fingerprint_mode="$2" ;; *) die "指纹模式应为 auto 或 strict" ;; esac
+        shift 2 ;;
+      --allow-cross-host)
+        case "${2:-}" in
+          fstab|mysql|postgresql|redis|docker|containerd|mongodb|rabbitmq) ALLOW_CROSS+=" $2 " ;;
+          *) die "不支持该跨机放行项，请查看 --help" ;;
+        esac
+        shift 2 ;;
       --skip-crontabs) do_crontabs=false; shift ;;
       --skip-services) do_services=false; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
@@ -711,8 +1446,11 @@ restore_main() {
   extract_metadata "${archive}"
   meta_dir="${TEMP_DIR}/.system-migrate"
   selected="${TEMP_DIR}/migration-packages.txt"
-  validated="${TEMP_DIR}/validated-services.txt"
   show_manifest "${meta_dir}/manifest"
+  compare_fingerprint "$meta_dir"
+  if [[ "$fingerprint_mode" == strict && "$HOST_MATCH" != SAME_SYSTEM ]]; then
+    die "strict 仅允许原系统恢复，当前判断 $HOST_MATCH"
+  fi
   list_migratable_packages "${meta_dir}/apt/dpkg-packages.tsv" >"$selected"
   while IFS= read -r package; do
     packages+=("$package")
@@ -722,8 +1460,23 @@ restore_main() {
   printf '安装 APT 软件: %s\n' "${do_packages}"
   printf '源机已安装的迁移服务: %s\n' "$(paste -sd ' ' "$selected")"
   printf '覆盖还原文件: %s\n' "${do_files}"
+  if $do_files; then
+    printf 'SSH authorized_keys: 保留目标机授权，合并去重\n'
+  fi
+  if $do_fstab && ! allow_item fstab; then
+    printf '合并 fstab 数据盘: false（指纹限制）\n'
+  else
+    printf '合并 fstab 数据盘: %s\n' "$do_fstab"
+  fi
+  if ! same_host && $do_files; then
+    printf '服务原始数据默认跳过，显式放行项 %s\n' "${ALLOW_CROSS:-无}"
+  fi
   printf '恢复 crontab:  %s\n' "${do_crontabs}"
   printf '恢复服务状态: %s\n' "${do_services}"
+  if $do_services && $FIREWALL_MANUAL; then
+    printf 'firewalld 状态: 跳过（人工启用）\n'
+  fi
+  printf '目标机原配置备份: /var/backups/system-migrate.*（实际恢复时创建）\n'
   printf '目标主机:     %s\n' "$(hostname -f 2>/dev/null || hostname)"
 
   if ${DRY_RUN}; then
@@ -734,7 +1487,7 @@ restore_main() {
   require_root
   warn "恢复会安装软件并覆盖目标机上的同名文件。建议先对目标机做快照。"
   warn "用户账号数据库不会自动覆盖；不存在的用户需先创建，避免 UID/GID 不一致。"
-  if ${do_services} && grep -Fxq 'firewalld' "$selected"; then
+  if ! $FIREWALL_MANUAL && ${do_services} && grep -Fxq 'firewalld' "$selected"; then
     warn "按源机状态应用 firewalld 可能影响当前连接，请先核对网卡、zone 和管理端口。"
   fi
   confirm "确认执行上述恢复计划吗？" || die "操作已取消"
@@ -742,28 +1495,70 @@ restore_main() {
   require_command flock
   exec 9>/run/lock/system-migrate.lock
   flock -n 9 || die "已有系统恢复任务正在运行"
-  if [[ ${packages[0]+set} ]]; then
-    ${do_services} && require_command systemctl
-    if ${do_packages}; then
-      require_command dpkg-query
-      install_missing_services "$do_services" "${packages[@]}"
+  local backup_parent="${TARGET_ROOT%/}/var/backups" fstab_ready=false
+  mkdir -p -- "$backup_parent"
+  SNAPSHOT_DIR="$(mktemp -d "$backup_parent/system-migrate.XXXXXXXX")"
+  log "目标机原配置备份目录 $SNAPSHOT_DIR"
+  if $do_files; then
+    prepare_files "$archive"
+  fi
+  if $do_fstab && allow_item fstab; then
+    local fstab="${TARGET_ROOT%/}/etc/fstab"
+    if [[ -f "$fstab" && ! -L "$fstab" ]] && cp -a -- "$fstab" "$SNAPSHOT_DIR/fstab"; then
+      fstab_ready=true
+    else
+      record_result 失败 "备份 fstab" "无法安全保存原配置，未合并"
     fi
   fi
-  if ${do_files}; then
-    restore_files "${archive}" "$selected"
+  if $do_crontabs; then
+    mkdir -- "$SNAPSHOT_DIR/crontabs"
+    prepare_crontabs "$meta_dir/crontabs"
   fi
-  if ${do_services} && [[ -s "$selected" ]]; then
-    systemctl daemon-reload
-    validate_service_configs "$selected" "$validated"
+  if $do_services && [[ -s "$selected" ]]; then
+    prepare_services "$selected"
   fi
-  if ${do_crontabs}; then
-    restore_crontabs "${meta_dir}/crontabs"
+  if [[ ! -r "$meta_dir/apt/dpkg-packages.tsv" ]]; then
+    no_services="备份缺少 dpkg 清单"
   fi
-  if ${do_services} && [[ -s "$selected" ]]; then
-    restore_services "$validated" "${meta_dir}/systemd" "$do_files"
+  if ! $do_packages; then
+    record_result 跳过 "软件包" "--skip-packages"
+  elif [[ -s "$selected" ]]; then
+    install_missing_services "$do_services" "${packages[@]}"
+  else
+    record_result 跳过 "软件包" "$no_services"
   fi
-
-  log "恢复完成。建议检查网络、用户 UID/GID、数据库一致性及服务日志后再切换流量。"
+  if $do_files; then
+    restore_files "$archive" "$selected"
+  else
+    record_result 跳过 "文件" "--skip-files"
+  fi
+  if $do_fstab && ! allow_item fstab; then
+    record_result 跳过 fstab "${HOST_MATCH}，未放行跨机挂载配置"
+  elif $do_fstab; then
+    if $fstab_ready && cmp -s "$fstab" "$SNAPSHOT_DIR/fstab"; then
+      restore_fstab "$archive"
+    else
+      record_result 跳过 fstab "原配置未备份或备份后有变更"
+    fi
+  else
+    record_result 跳过 fstab "未指定 --restore-fstab"
+  fi
+  if $do_crontabs; then
+    restore_crontabs "$meta_dir/crontabs"
+  else
+    record_result 跳过 "用户 crontab" "--skip-crontabs"
+  fi
+  if $do_services && $FIREWALL_MANUAL && { $FIREWALL_FILES || grep -Fxq firewalld "$selected"; }; then
+    check_manual_firewall
+  fi
+  if ! $do_services; then
+    record_result 跳过 "服务" "--skip-services"
+  elif [[ -s "$selected" ]]; then
+    restore_services "$selected" "$meta_dir/systemd" "$do_files"
+  else
+    record_result 跳过 "服务" "$no_services"
+  fi
+  restore_summary
 }
 
 main() {
@@ -771,10 +1566,16 @@ main() {
   case "${action}" in
     backup) shift; backup_main "$@" ;;
     restore) shift; restore_main "$@" ;;
-    inspect) shift; inspect_main "$@" ;;
+    inspect|compare) shift; inspect_main "$action" "$@" ;;
+    fingerprint)
+      case "${2:-}" in
+        -h|--help) usage ;;
+        '') collect_fingerprint ;;
+        *) die "未知 fingerprint 选项" ;;
+      esac ;;
     -h|--help|help) usage ;;
     '') usage; exit 1 ;;
-    *) die "未知操作：${action}（应为 backup、restore 或 inspect）" ;;
+    *) die "未知操作：${action}（应为 backup、restore、inspect、fingerprint 或 compare）" ;;
   esac
 }
 

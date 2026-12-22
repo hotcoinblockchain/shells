@@ -167,6 +167,21 @@ curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devop
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devops/vim_set.sh | bash
 ```
 
+## 使用 rsync 并行备份目录
+
+适用于 Linux，需要 Bash、GNU coreutils、GNU find、`flock` 和 rsync 3.1.3 或更高版本。请先确认目标磁盘已挂载。
+
+```bash
+sudo bash rsync-dir-backup.sh
+sudo bash rsync-dir-backup.sh --src /data/app --dest /mnt/backups/app --jobs 16
+```
+
+检测到源文件消失，或最终同步需要补传文件、清理已删除条目时，脚本打印警告并继续备份。已删除的文件可能不在副本中，持续写入的文件可能不一致。权限不足、磁盘写入失败等其他错误仍会中止备份。
+
+`--src` 和 `--dest` 使用绝对路径，默认将 `/root/` 下的内容直接复制到 `/coins/backups/root/`。目标路径不能经过符号链接，目标父目录应归执行用户所有，且组和其他用户均无写权限。脚本自动创建缺失的父目录。目标非空时退出，可另选新的 `--dest` 保留旧备份。`--jobs` 指定并发进程数，范围为 1–64，默认 8。
+
+普通文件按文件分组复制，单个大文件不会拆分。脚本最后同步硬链接、软链接、权限、ACL 和扩展属性，成功后才将同盘暂存目录改名为目标目录，顶层权限为 `0700`。失败时清理本次暂存文件。备份期间仍在写入的文件可能处于不同时间点，需要一致性时请先暂停写入。
+
 ## Fast Directory Backup
 
 主要依赖 `zstd`、`rsync`、GNU `tar`、`flock` 和 `sha256sum`。Ubuntu/Debian 通常只需额外安装以下软件包，然后赋予脚本执行权限：
@@ -219,6 +234,17 @@ chmod +x fastdir-backup.sh
   --threads 0 \
   --level 1 \
   --exclude '.cache'
+```
+
+脚本自动创建缺失的归档父目录。备份期间文件发生变化时（GNU tar 退出码 1），脚本打印警告，继续测试压缩包并生成 SHA-256 校验文件。变动文件的内容可能不一致。tar 致命错误、压缩失败或压缩包测试失败仍会终止备份。
+
+PM2 运行时，可按需用以下命令跳过持续写入的日志和套接字，保留 `.pm2/dump.pm2`。如需完整保留日志，请先暂停写入。
+
+```bash
+sudo ./fastdir-backup.sh backup --source /root \
+  --output "/coins/backups/root-$(date +%Y%m%d-%H%M%S).tar.zst" \
+  --threads 0 --level 1 --exclude './.pm2/pm2.log' \
+  --exclude './.pm2/logs' --exclude './.pm2/*.sock'
 ```
 
 常用参数：

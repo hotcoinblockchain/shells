@@ -30,6 +30,7 @@
 │   ├── auto_parted.sh               # 自动分区、格式化并挂载数据盘
 │   ├── cleanup-system-logs.sh       # 按时间和容量轮转、清理系统日志
 │   ├── crontab-backup-restore.sh    # 备份和恢复当前用户的 crontab
+│   ├── rsync-dir-backup.sh          # 使用 rsync 并行备份目录
 │   ├── fastdir-backup.sh            # 使用 tar/zstd 快速备份并分阶段恢复目录
 │   ├── firewalld_rules_manager.sh   # 导出和导入 firewalld 配置
 │   ├── harden_sshd.sh               # 加固 sshd 密码和 root 登录配置
@@ -191,6 +192,17 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/update
 
 ## DevOps 脚本
 
+### 使用 rsync 并行备份目录
+
+适用于 Linux，需要 rsync 3.1.3 或更高版本。默认使用最多 8 个进程将 `/root` 的内容复制到 `/coins/backups/root`。请指定绝对路径，目标目录须为空或尚不存在。
+
+```bash
+sudo bash devops/rsync-dir-backup.sh
+sudo bash devops/rsync-dir-backup.sh --src /data/app --dest /mnt/backups/app --jobs 16
+```
+
+检测到源文件消失，或最终同步需要补传文件、清理已删除条目时，脚本打印警告并继续备份。已删除的文件可能不在副本中，持续写入的文件可能不一致。权限不足、磁盘写入失败等其他错误仍会中止备份。
+
 ### 快速目录备份与恢复
 
 主要依赖 `zstd`、`rsync`、GNU `tar`、`flock` 和 `sha256sum`。Ubuntu/Debian 通常只需额外安装以下软件包，然后赋予脚本执行权限：
@@ -243,6 +255,17 @@ chmod +x devops/fastdir-backup.sh
   --threads 0 \
   --level 1 \
   --exclude '.cache'
+```
+
+脚本自动创建缺失的归档父目录。备份期间文件发生变化时（GNU tar 退出码 1），脚本打印警告，继续测试压缩包并生成 SHA-256 校验文件。变动文件的内容可能不一致。tar 致命错误、压缩失败或压缩包测试失败仍会终止备份。
+
+PM2 运行时，可按需用以下命令跳过持续写入的日志和套接字，保留 `.pm2/dump.pm2`。如需完整保留日志，请先暂停写入。
+
+```bash
+sudo ./devops/fastdir-backup.sh backup --source /root \
+  --output "/coins/backups/root-$(date +%Y%m%d-%H%M%S).tar.zst" \
+  --threads 0 --level 1 --exclude './.pm2/pm2.log' \
+  --exclude './.pm2/logs' --exclude './.pm2/*.sock'
 ```
 
 其他常用参数包括：`--threads 16` 使用 16 个压缩线程；重复使用 `--exclude` 排除多个模式；`--one-file-system` 不跨挂载点；`--level 1` 到 `--level 19` 调整压缩速度和压缩率；`--staging-dir /data/tmp` 在另一块大硬盘上临时解压。
