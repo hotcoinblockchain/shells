@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Debian/Ubuntu 系统备份与迁移脚本
+# Debian/Ubuntu、Alibaba Cloud Linux 与 RHEL 系列系统备份与迁移脚本
 # 备份：root 的 .ssh、fstab、Nginx/Tinyproxy/firewalld 配置、crontab 和迁移元数据
 # 恢复：安装源机已安装的四项服务、还原并检查配置、恢复服务启用和运行状态
 
@@ -8,7 +8,7 @@ IFS=$'\n\t'
 umask 077
 
 readonly SCRIPT_NAME="${0##*/}"
-readonly SCRIPT_VERSION="1.1.0"
+readonly SCRIPT_VERSION="1.2.0"
 readonly APT_SERVICE_POLICY="/usr/sbin/policy-rc.d"
 
 TEMP_DIR=""
@@ -16,6 +16,7 @@ PARTIAL_ARCHIVE=""
 SERVICE_POLICY_TEMP=""
 FSTAB_TEMP=""
 KEYS_TEMP=""
+NGINX_TEMP=""
 ASSUME_YES=false
 DRY_RUN=false
 
@@ -35,6 +36,9 @@ remove_service_policy() {
 cleanup() {
   [[ "$BASH_SUBSHELL" -eq 0 ]] || return 0
   remove_service_policy
+  if [[ -n "$NGINX_TEMP" ]]; then
+    rm -f -- "$NGINX_TEMP"
+  fi
   if [[ -n "$KEYS_TEMP" ]]; then
     rm -f -- "$KEYS_TEMP"
   fi
@@ -59,6 +63,7 @@ usage() {
   system_migrate.sh backup [选项]
   system_migrate.sh restore --archive <备份包> [选项]
   system_migrate.sh inspect --archive <备份包>
+  system_migrate.sh --version
   system_migrate.sh fingerprint
   system_migrate.sh compare --archive <备份包>
 
@@ -74,7 +79,7 @@ usage() {
 恢复选项：
   -a, --archive FILE         要恢复的备份包
       --skip-packages        不安装源机已安装的 nginx、tinyproxy、cron、firewalld
-                             默认跳过目标 APT 找不到或没有安装候选的包，并列出清单
+                             按目标系统选用 apt-get、dnf 或 yum，仓库缺包时跳过并汇总
       --skip-files           跳过普通文件恢复，不影响显式指定的 --restore-fstab
       --restore-fstab        仅合并目标机存在且无冲突的 UUID 数据盘，不执行挂载
       --fingerprint-mode MODE  auto（默认）或 strict（仅 SAME_SYSTEM 可恢复）
@@ -86,7 +91,11 @@ usage() {
   -y, --yes                  不询问确认（适合自动化）
 
 恢复前自动保存原配置到 /var/backups/system-migrate.*（保留供人工核查）。
-单项失败自动回滚对应配置，APT 安装及其副作用无法完整撤销。
+单项失败自动回滚对应配置，软件包安装及其副作用无法完整撤销。
+支持 Debian/Ubuntu 与 RPM 系统（含 Alibaba Cloud Linux 4）之间迁移。
+cron 在 RPM 系统对应 cronie 和 crond.service。跨发行版系列默认手工启用 firewalld。
+跨系列时仅在原默认用户不存在、目标默认用户存在时转换 nginx.conf 的 user 指令。
+不会自动启用 sites-available 站点或添加第三方软件源。
 恢复时独立项失败后继续，最后逐项汇总。退出码 0 表示无失败（可能有跳过），
 2 表示存在失败项，1 表示参数、备份包、权限或锁等前置检查失败。
 
@@ -103,7 +112,7 @@ inspect 只读取备份包，显示来源机器、时间、系统版本和内容
   .ssh/authorized_keys 单独合并，按公钥去重，保留目标机已有授权及限制。
   重装及跨机器仍恢复 /root/.ssh（含私钥），请妥善保护备份包。
   主机不一致、冲突、指纹缺失（包括旧包）时，默认跳过 fstab 和服务原始数据。
-  仅同机且网卡指纹一致时同步 firewalld 状态。否则仅恢复并离线校验配置，
+  仅同机、同发行版系列且网卡指纹一致时同步 firewalld 状态。否则仅恢复并离线校验配置，
   保留已有服务状态，新装不启用，核对网卡和管理端口后人工开启。
   --yes 不绕过设备判断。指纹只用于防误操作，仅恢复可信备份包。
 
@@ -239,6 +248,8 @@ collect_fingerprint() {
 
 compare_fingerprint() {
   local source="$1/fingerprint/v1.tsv" target="$TEMP_DIR/local-fingerprint" result
+  detect_platform
+  SOURCE_FAMILY="$(source_family "$1")"
   HOST_MATCH=UNKNOWN
   FIREWALL_MANUAL=true
   collect_fingerprint >"$target"
@@ -280,7 +291,9 @@ compare_fingerprint() {
       cat "$TEMP_DIR/fingerprint-report"
     fi
     HOST_MATCH="${result%% *}"
-    if same_host && [[ "${result#* }" == 1 ]]; then FIREWALL_MANUAL=false; fi
+    if same_host && [[ "${result#* }" == 1 && "$SOURCE_FAMILY" == "$TARGET_FAMILY" && "$TARGET_FAMILY" != unknown ]]; then
+      FIREWALL_MANUAL=false
+    fi
   fi
   printf '设备判断 %s\n' "$HOST_MATCH"
   if $FIREWALL_MANUAL; then
@@ -297,35 +310,101 @@ allow_item() {
 }
 
 
+TARGET_FAMILY=unknown
+TARGET_PM=none
+SOURCE_FAMILY=unknown
+
+detect_platform() {
+  TARGET_FAMILY=unknown
+  local release="${TARGET_ROOT%/}/etc/os-release" ids=""
+  if [[ -r "$release" ]]; then
+    ids="$(awk -F= '$1=="ID" || $1=="ID_LIKE" {gsub(/["\047]/,"",$2); printf " %s ",tolower($2)}' "$release")"
+  fi
+  case "$ids" in
+    *" alinux "*|*" anolis "*|*" openanolis "*|*" openeuler "*|*" amzn "*|*" ol "*|\
+    *" rhel "*|*" centos "*|*" fedora "*|*" rocky "*|*" almalinux "*) TARGET_FAMILY=rpm ;;
+    *" debian "*|*" ubuntu "*) TARGET_FAMILY=deb ;;
+    *)
+      if command -v rpm >/dev/null && { command -v dnf >/dev/null || command -v yum >/dev/null; }; then
+        TARGET_FAMILY=rpm
+      elif command -v dpkg-query >/dev/null || command -v apt-get >/dev/null; then
+        TARGET_FAMILY=deb
+      fi ;;
+  esac
+  TARGET_PM=none
+  if [[ "$TARGET_FAMILY" == rpm ]]; then
+    if command -v dnf >/dev/null; then TARGET_PM=dnf
+    elif command -v yum >/dev/null; then TARGET_PM=yum
+    fi
+  elif [[ "$TARGET_FAMILY" == deb ]] && command -v apt-get >/dev/null; then
+    TARGET_PM=apt-get
+  fi
+}
+
+source_family() {
+  if [[ -r "$1/rpm/packages.tsv" ]]; then
+    printf 'rpm\n'
+  elif [[ -r "$1/apt/dpkg-packages.tsv" ]]; then
+    printf 'deb\n'
+  else
+    printf 'unknown\n'
+  fi
+}
+
+# Keep logical service IDs stable across inventories, snapshots and rollback.
+target_package() {
+  if [[ "$1" == cron && "$TARGET_FAMILY" == rpm ]]; then
+    printf 'cronie\n'
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+service_unit() {
+  if [[ "$1" == cron && "$2" == rpm ]]; then
+    printf 'crond.service\n'
+  else
+    printf '%s.service\n' "$1"
+  fi
+}
+
+
 collect_metadata() {
   local meta_dir="$1"
   mkdir -p "${meta_dir}/apt" "${meta_dir}/systemd" "${meta_dir}/crontabs" \
     "${meta_dir}/accounts" "${meta_dir}/inventory" "${meta_dir}/fingerprint"
+  detect_platform
   collect_fingerprint >"$meta_dir/fingerprint/v1.tsv"
 
   {
     printf 'format_version=1\n'
+    printf 'package_family=%s\n' "$TARGET_FAMILY"
     printf 'script_version=%s\n' "${SCRIPT_VERSION}"
     printf 'created_at=%s\n' "$(date --iso-8601=seconds)"
     printf 'hostname=%s\n' "$(hostname -f 2>/dev/null || hostname)"
     printf 'kernel=%s\n' "$(uname -srmo)"
-    if [[ -r /etc/os-release ]]; then
+    if [[ -r "${TARGET_ROOT%/}/etc/os-release" ]]; then
       # shellcheck disable=SC1091
-      . /etc/os-release
+      . "${TARGET_ROOT%/}/etc/os-release"
       printf 'os_id=%s\n' "${ID:-unknown}"
       printf 'os_version=%s\n' "${VERSION_ID:-unknown}"
       printf 'os_pretty_name=%s\n' "${PRETTY_NAME:-unknown}"
     fi
   } >"${meta_dir}/manifest"
 
-  if command -v dpkg-query >/dev/null 2>&1; then
+  if [[ "$TARGET_FAMILY" == rpm ]] && command -v rpm >/dev/null; then
+    mkdir -p "$meta_dir/rpm"
+    rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{ARCH}\n' >"$meta_dir/rpm/packages.tsv"
+  elif [[ "$TARGET_FAMILY" == deb ]] && command -v dpkg-query >/dev/null; then
     dpkg-query -W -f='${binary:Package}\t${Version}\t${Architecture}\t${db:Status-Abbrev}\n' \
-      >"${meta_dir}/apt/dpkg-packages.tsv"
-  fi
-  write_if_command "${meta_dir}/apt/manual-packages.txt" apt-mark showmanual
-  write_if_command "${meta_dir}/apt/held-packages.txt" apt-mark showhold
-  if command -v debconf-get-selections >/dev/null 2>&1; then
-    debconf-get-selections >"${meta_dir}/apt/debconf-selections.txt" 2>/dev/null || true
+      >"$meta_dir/apt/dpkg-packages.tsv"
+    write_if_command "$meta_dir/apt/manual-packages.txt" apt-mark showmanual
+    write_if_command "$meta_dir/apt/held-packages.txt" apt-mark showhold
+    if command -v debconf-get-selections >/dev/null 2>&1; then
+      debconf-get-selections >"$meta_dir/apt/debconf-selections.txt" 2>/dev/null || true
+    fi
+  else
+    warn "未找到对应的 dpkg 或 RPM 数据库工具，无法备份软件包清单"
   fi
 
   if command -v systemctl >/dev/null 2>&1; then
@@ -527,7 +606,7 @@ show_manifest() {
     -e 's/^hostname=/来源主机: /p' \
     -e 's/^os_pretty_name=/来源系统: /p' \
     -e 's/^kernel=/来源内核: /p' \
-    -e 's/^script_version=/脚本版本: /p' \
+    -e 's/^script_version=/备份脚本版本: /p' \
     "${manifest}"
 }
 
@@ -554,18 +633,21 @@ inspect_main() {
   printf '压缩包大小: %s\n' "$(du -h -- "${archive}" | awk '{print $1}')"
   printf '归档条目数: %s\n' "$(list_archive "${archive}" | wc -l | tr -d ' ')"
   printf '待迁移服务包:\n'
-  list_migratable_packages "${TEMP_DIR}/.system-migrate/apt/dpkg-packages.tsv"
+  list_migratable_packages "${TEMP_DIR}/.system-migrate"
   printf '用户 crontab: %s\n' "$(find "${TEMP_DIR}/.system-migrate/crontabs" -type f 2>/dev/null | wc -l | tr -d ' ')"
 }
 
 list_migratable_packages() {
-  local inventory="$1"
-  if [[ ! -r "$inventory" ]]; then
-    warn "备份缺少 dpkg 安装清单，无法确认源机安装的服务包"
-    return 0
-  fi
-  awk -F '\t' '
-    $4 ~ /^.i[[:space:]]*$/ {
+  local inventory family
+  family="$(source_family "$1")"
+  case "$family" in
+    deb) inventory="$1/apt/dpkg-packages.tsv" ;;
+    rpm) inventory="$1/rpm/packages.tsv" ;;
+    *) warn "备份缺少 dpkg 或 RPM 安装清单，无法选择源机服务包"; return 0 ;;
+  esac
+  awk -F '\t' -v family="$family" '
+    family=="rpm" || $4 ~ /^.i[[:space:]]*$/ {
+      if (family=="rpm" && $1=="cronie") $1="cron"
       sub(/:[^:]+$/, "", $1)
       if ($1 ~ /^nginx-(core|full|light|extras)$/) $1 = "nginx"
       installed[$1] = 1
@@ -761,7 +843,7 @@ prepare_crontabs() {
     id -- "$user" >/dev/null 2>&1 || continue
     base="$SNAPSHOT_DIR/crontabs/$user"
     if ! command -v crontab >/dev/null; then
-      if [[ ! -e "${TARGET_ROOT%/}/var/spool/cron/crontabs/$user" ]] && : >"$base.absent"; then
+      if [[ ! -e "${TARGET_ROOT%/}/var/spool/cron/crontabs/$user" && ! -e "${TARGET_ROOT%/}/var/spool/cron/$user" ]] && : >"$base.absent"; then
         continue
       fi
     elif LC_ALL=C crontab -u "$user" -l >"$base.tmp" 2>"$err"; then
@@ -793,7 +875,7 @@ prepare_services() {
   local package unit active enabled
   while IFS= read -r package; do
     if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then continue; fi
-    unit="$package.service"
+    unit="$(service_unit "$package" "$TARGET_FAMILY")"
     active="$(systemctl is-active "$unit" 2>/dev/null || true)"
     enabled="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
     case "$active" in
@@ -849,7 +931,8 @@ rollback_unit() {
 }
 
 rollback_service() {
-  local package="$1" unit="$1.service" before="$ROLLBACK_FAILED"
+  local package="$1" unit before="$ROLLBACK_FAILED"
+  unit="$(service_unit "$package" "$TARGET_FAMILY")"
   rollback_files "$package"
   if [[ "$before" != "$ROLLBACK_FAILED" ]]; then
     rollback_result 失败 "$unit" "文件回滚不完整，未重新加载服务"
@@ -881,7 +964,7 @@ restore_summary() {
   fi
   printf '回滚成功 %d 项，回滚失败 %d 项\n目标机备份目录 %s\n' "$ROLLBACK_OK" "$ROLLBACK_FAILED" "$SNAPSHOT_DIR"
   if (( RESTORE_FAILED || ROLLBACK_FAILED )); then
-    warn "存在失败项，请核查回滚结果。APT 软件包及安装脚本副作用不会自动撤销"
+    warn "存在失败项，请核查回滚结果。软件包及安装脚本副作用不会自动撤销"
     exit 2
   fi
 }
@@ -904,9 +987,14 @@ run_item() {
 
 package_is_installed() {
   local status
-  status="$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)"
-  [[ "$status" == installed ]]
+  if [[ "$TARGET_FAMILY" == rpm ]]; then
+    rpm -q "$1" >/dev/null 2>&1
+  else
+    status="$(dpkg-query -W -f='${db:Status-Status}' "$1" 2>/dev/null || true)"
+    [[ "$status" == installed ]]
+  fi
 }
+
 
 prepare_apt() {
   command -v apt-get >/dev/null || { warn "缺少 apt-get"; return 1; }
@@ -921,25 +1009,56 @@ prepare_apt() {
   ln -T -- "$SERVICE_POLICY_TEMP" "$APT_SERVICE_POLICY"
 }
 
+# Only classify a diagnostic for the requested package as unavailable.
+# Failed repositories, broken dependencies and RPM transactions remain errors.
+install_rpm_package() {
+  local name="$1" output="$TEMP_DIR/rpm-install.log" rc
+  if LC_ALL=C "$TARGET_PM" -y install "$name" >"$output" 2>&1; then
+    if package_is_installed "$name"; then
+      record_result 成功 "软件包 $name" "$TARGET_PM 安装完成"
+      return 0
+    fi
+    rc=1
+  else
+    rc=$?
+  fi
+  if ! grep -Eiq 'failed to download metadata|failed to synchronize cache|cannot find a valid baseurl|cannot download repomd|ignoring repositories:' "$output" &&
+      grep -Fxq -e "No match for argument: $name" -e "Error: Unable to find a match: $name" \
+        -e "No package $name available." -e "No match for argument: $name." "$output"; then
+    record_result 跳过 "软件包 $name" "$TARGET_PM 当前仓库无可安装版本"
+    return 3
+  fi
+  cat "$output" >&2
+  record_result 失败 "软件包 $name" "$TARGET_PM 安装或 RPM 校验失败（退出码 ${rc}），$(tail -n 1 "$output")"
+  return 1
+}
+
 install_missing_services() {
-  local reconcile="$1" package unit state diagnostics rc i
-  local -a disable_args
+  local reconcile="$1" package name unit state diagnostics rc i query
+  local -a disable_args missing=()
   local keep_firewall=false
-  local -a missing=()
   shift
+  case "$TARGET_FAMILY" in
+    deb) query=dpkg-query ;;
+    rpm) query=rpm ;;
+    *) record_result 失败 "软件包" "无法识别目标机包管理器，继续其他恢复项"; return 0 ;;
+  esac
   for package in "$@"; do
+    name="$(target_package "$package")"
     if [[ "$FAILED_CONFIGS" == *" $package "* ]]; then
-      record_result 跳过 "软件包 $package" "目标配置备份不完整"
-    elif ! command -v dpkg-query >/dev/null; then
-      record_result 失败 "软件包 $package" "缺少 dpkg-query"
-    elif package_is_installed "$package"; then
-      record_result 跳过 "软件包 $package" "目标机已安装"
+      record_result 跳过 "软件包 $name" "目标配置备份不完整"
+    elif ! command -v "$query" >/dev/null; then
+      record_result 失败 "软件包 $name" "目标机缺少 $query"
+    elif package_is_installed "$name"; then
+      record_result 跳过 "软件包 $name" "目标机已安装"
+    elif [[ "$TARGET_PM" == none ]]; then
+      record_result 失败 "软件包 $name" "目标机没有适用的安装工具"
     else
       missing+=("$package")
     fi
   done
   [[ ${missing[0]+set} ]] || return 0
-  if ! run_item "APT" "更新索引并设置临时服务策略" prepare_apt; then
+  if [[ "$TARGET_FAMILY" == deb ]] && ! run_item "APT" "更新索引并设置临时服务策略" prepare_apt; then
     remove_service_policy
     for package in "${missing[@]}"; do
       record_result 跳过 "软件包 $package" "APT 准备失败"
@@ -948,39 +1067,49 @@ install_missing_services() {
   fi
 
   for package in "${missing[@]}"; do
-    # Only clear an APT-created boot link. Never disable a pre-existing unit.
+    name="$(target_package "$package")"
+    unit="$(service_unit "$package" "$TARGET_FAMILY")"
     if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then
       if systemctl cat firewalld.service >/dev/null 2>&1; then keep_firewall=true; fi
     fi
-    if diagnostics="$(trap - ERR; LC_ALL=C apt-get -s install --no-install-recommends "$package" 2>&1)"; then
-      # Maintainer scripts may write configuration even if installation fails.
-      for ((i=1; i<=FILE_COUNT; i++)); do
-        if [[ "${FILE_GROUP[i]}" == "$package" && "${FILE_STATUS[i]}" == ready ]]; then
-          FILE_STATUS[i]=pending
+    if [[ "$TARGET_FAMILY" == deb ]]; then
+      if diagnostics="$(trap - ERR; LC_ALL=C apt-get -s install --no-install-recommends "$name" 2>&1)"; then
+        :
+      else
+        rc=$?
+        if grep -Fxq -e "E: Unable to locate package $name" \
+            -e "E: Package '$name' has no installation candidate" <<<"$diagnostics"; then
+          record_result 跳过 "软件包 $name" "目标 APT 无可安装版本"
+        else
+          printf '%s\n' "$diagnostics" >&2
+          FAILED_INSTALLS+=" $package "
+          record_result 失败 "软件包 $name" "APT 预演失败（退出码 ${rc}），${diagnostics##*$'\n'}"
         fi
-      done
-      if ! DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 run_item "软件包 $package" "安装" \
-          apt-get install -y --no-install-recommends "$package"; then
-        FAILED_INSTALLS+=" $package "
-        rollback_files "$package"
         continue
       fi
-    else
-      rc=$?
-      if grep -Fxq -e "E: Unable to locate package $package" \
-          -e "E: Package '$package' has no installation candidate" <<<"$diagnostics"; then
-        record_result 跳过 "软件包 $package" "目标 APT 无可安装版本"
-      else
-        printf '%s\n' "$diagnostics" >&2
-        FAILED_INSTALLS+=" $package "
-        record_result 失败 "软件包 $package" "APT 预演失败（退出码 ${rc}），${diagnostics##*$'\n'}"
+    fi
+    for ((i=1; i<=FILE_COUNT; i++)); do
+      if [[ "${FILE_GROUP[i]}" == "$package" && "${FILE_STATUS[i]}" == ready ]]; then
+        FILE_STATUS[i]=pending
       fi
+    done
+    rc=0
+    if [[ "$TARGET_FAMILY" == rpm ]]; then
+      install_rpm_package "$name" || rc=$?
+    else
+      DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 run_item "软件包 $name" "安装" \
+        apt-get install -y --no-install-recommends "$name" || rc=$?
+    fi
+    if (( rc == 3 )); then continue; fi
+    if (( rc != 0 )); then
+      FAILED_INSTALLS+=" $package "
+      rollback_files "$package"
       continue
     fi
+
     # Prevent boot activation before configuration validation.
     if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL && $keep_firewall; then continue; fi
     if $reconcile || { [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; }; then
-      unit="${package}.service"
       state="$(systemctl is-enabled "$unit" 2>/dev/null || true)"
       case "$state" in
         enabled) disable_args=(disable) ;;
@@ -1000,6 +1129,52 @@ install_missing_services() {
   remove_service_policy
 }
 
+# Only change the distro default worker user in an incoming nginx.conf.
+# Do not rewrite arbitrary accounts, certificates, includes or site activation.
+adapt_nginx_user() {
+  local file="${TARGET_ROOT%/}/etc/nginx/nginx.conf" old new
+  case "$SOURCE_FAMILY/$TARGET_FAMILY" in
+    deb/rpm) old=www-data; new=nginx ;;
+    rpm/deb) old=nginx; new=www-data ;;
+    *) return 0 ;;
+  esac
+  [[ -f "$file" && ! -L "$file" ]] || return 0
+  if id -u "$old" >/dev/null 2>&1 || ! id -u "$new" >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! grep -Eq "^[[:space:]]*user[[:space:]]+${old}[[:space:]]*;" "$file"; then
+    return 0
+  fi
+  NGINX_TEMP="$(mktemp "${file}.system-migrate.XXXXXXXX")" || return
+  cp -p -- "$file" "$NGINX_TEMP" || return
+  sed -E "s/^([[:space:]]*user[[:space:]]+)${old}([[:space:]]*;)/\\1${new}\\2/" "$file" >"$NGINX_TEMP" || return
+  mv -f -- "$NGINX_TEMP" "$file" || return
+  NGINX_TEMP=""
+  log "nginx.conf 工作用户由 $old 转为 $new"
+}
+
+restore_labels() {
+  local paths="$1"
+  [[ -e "${TARGET_ROOT%/}/sys/fs/selinux/enforce" ]] || return 0
+  if ! command -v restorecon >/dev/null; then
+    warn "SELinux 已启用但缺少 restorecon，请人工核对文件标签"
+    return 0
+  fi
+  # Relabel only restored paths. Never recursively change unrelated files.
+  awk -v root="$TARGET_ROOT" '{print root $0}' "$paths" >"$TEMP_DIR/label-paths" || return
+  restorecon -i -f "$TEMP_DIR/label-paths"
+}
+
+restore_member() {
+  local paths="$1"
+  shift
+  extract_member "$@" || return
+  if grep -Fxq 'etc/nginx/nginx.conf' "$paths"; then
+    adapt_nginx_user || return
+  fi
+  restore_labels "$paths"
+}
+
 restore_files() {
   local archive="$1" selected="$2" package member path group i
   local -a member_args
@@ -1017,6 +1192,9 @@ restore_files() {
     extract_args+=(--exclude='etc/systemd/system/*firewalld.service'
                    --exclude='etc/systemd/system/dbus-org.fedoraproject.FirewallD1.service')
   fi
+  # Do not restore distribution-specific cron boot links on either family.
+  extract_args+=(--exclude='etc/systemd/system/*.wants/crond.service'
+                 --exclude='etc/systemd/system/*.requires/crond.service')
   # Older archives include systemd's boot links. Reconcile the selected
   # services after validation instead of restoring their links with tar.
   while IFS= read -r package; do
@@ -1043,6 +1221,8 @@ restore_files() {
           KEYS_TEMP=""
         fi
         record_result 跳过 "/$path 回滚" "未提交合并，原授权未被覆盖"
+      elif ! restore_labels "$SNAPSHOT_DIR/file-$i.paths"; then
+        record_result 失败 "SELinux /$path" "标签恢复失败，已保留合并后的授权文件，请检查 SSH 登录"
       fi
       continue
     fi
@@ -1053,7 +1233,7 @@ restore_files() {
       member_args+=(--no-overwrite-dir)
     fi
     FILE_STATUS[i]=pending
-    if run_item "文件 /$path" "解压" extract_member "$archive" "$member" "${member_args[@]}"; then
+    if run_item "文件 /$path" "解压" restore_member "$SNAPSHOT_DIR/file-$i.paths" "$archive" "$member" "${member_args[@]}"; then
       FILE_RESULT[i]=${#RESTORE_RESULTS[@]}
     else
       FAILED_CONFIGS+=" $group "
@@ -1291,7 +1471,9 @@ validate_cron_config() {
     id -- "$user" >/dev/null 2>&1 || { warn "$config 引用了目标机不存在的用户：$user"; return 1; }
   done <"$users"
   help="$(LC_ALL=C crontab -h 2>&1 || true)"
-  if [[ "$help" == *'[-n]'* ]]; then
+  if [[ "$TARGET_FAMILY" == rpm && "$help" == *"-T"* ]]; then
+    crontab -T "$scratch"
+  elif [[ "$TARGET_FAMILY" == deb && "$help" == *'[-n]'* ]]; then
     crontab -n -u root "$scratch"
   else
     warn "当前 crontab 无离线语法检查选项，仅检查了 /etc/crontab 的字段与用户"
@@ -1302,7 +1484,7 @@ validate_service_config() {
   case "$1" in
     nginx) nginx -t ;;
     firewalld) firewall-offline-cmd --check-config ;;
-    cron) validate_cron_config ;;
+    cron|crond) validate_cron_config ;;
     tinyproxy)
       if ! awk '
         tolower($1) == "port" {
@@ -1320,8 +1502,8 @@ validate_service_config() {
 }
 
 restore_running_state() {
-  local unit="$1" running="$2" reload="$3" rc
-  if grep -Fxq -- "$unit" "$running"; then
+  local unit="$1" running="$2" reload="$3" source_unit="$4" rc
+  if grep -Fxq -- "$source_unit" "$running"; then
     if $reload && systemctl is-active --quiet "$unit"; then
       systemctl reload-or-restart "$unit" || return
     else
@@ -1338,8 +1520,8 @@ restore_running_state() {
 }
 
 restore_enabled_state() {
-  local unit="$1" enabled="$2" state rc
-  if grep -Fxq -- "$unit" "$enabled"; then
+  local unit="$1" enabled="$2" source_unit="$3" state rc
+  if grep -Fxq -- "$source_unit" "$enabled"; then
     systemctl enable "$unit"
   else
     rc=$?
@@ -1363,17 +1545,18 @@ check_manual_firewall() {
       record_result 跳过 "firewalld.service 配置校验" "缺少 firewall-offline-cmd，启用前请人工核查"
     fi
   fi
-  record_result 跳过 "firewalld.service 状态" "${HOST_MATCH}，主机或网卡未确认一致，请核对规则后人工开启"
+  record_result 跳过 "firewalld.service 状态" "${HOST_MATCH}，主机、系统系列或网卡未确认一致，请核对规则后人工开启"
 }
 
 restore_services() {
-  local selected="$1" service_dir="$2" reload="$3" package unit ready=true index
+  local selected="$1" service_dir="$2" reload="$3" package unit source_unit ready=true index
   local running="$service_dir/running-services.txt" enabled="$service_dir/enabled-services.txt"
   if ! $FIREWALL_MANUAL || grep -Fvxq firewalld "$selected"; then
     run_item systemd "重新加载单元" systemctl daemon-reload || ready=false
   fi
   while IFS= read -r package; do
-    unit="${package}.service"
+    unit="$(service_unit "$package" "$TARGET_FAMILY")"
+    source_unit="$(service_unit "$package" "$SOURCE_FAMILY")"
     if [[ "$package" == firewalld ]] && $FIREWALL_MANUAL; then continue; fi
     if ! $ready; then
       record_result 跳过 "$unit" "systemd 重新加载失败"
@@ -1390,7 +1573,7 @@ restore_services() {
     else
       if [[ ! -f "$running" ]]; then
         record_result 跳过 "$unit 运行状态" "缺少源机运行状态清单"
-      elif ! run_item "$unit 运行状态" "恢复" restore_running_state "$unit" "$running" "$reload"; then
+      elif ! run_item "$unit 运行状态" "恢复" restore_running_state "$unit" "$running" "$reload" "$source_unit"; then
         rollback_service "$package"
         record_result 跳过 "$unit 自启" "运行状态恢复失败"
         continue
@@ -1399,7 +1582,7 @@ restore_services() {
         record_result 跳过 "$unit 自启" "缺少源机自启清单"
       else
         index=$((${#RESTORE_RESULTS[@]} - 1))
-        if ! run_item "$unit 自启" "恢复" restore_enabled_state "$unit" "$enabled"; then
+        if ! run_item "$unit 自启" "恢复" restore_enabled_state "$unit" "$enabled" "$source_unit"; then
           if [[ -f "$running" ]]; then
             RESTORE_RESULTS[index]="[已尝试回滚] $unit 运行状态 — 见回滚结果"
             RESTORE_OK=$((RESTORE_OK - 1))
@@ -1451,15 +1634,23 @@ restore_main() {
   if [[ "$fingerprint_mode" == strict && "$HOST_MATCH" != SAME_SYSTEM ]]; then
     die "strict 仅允许原系统恢复，当前判断 $HOST_MATCH"
   fi
-  list_migratable_packages "${meta_dir}/apt/dpkg-packages.tsv" >"$selected"
+  list_migratable_packages "$meta_dir" >"$selected"
   while IFS= read -r package; do
     packages+=("$package")
   done <"$selected"
 
   printf '\n--- 恢复计划 ---\n'
-  printf '安装 APT 软件: %s\n' "${do_packages}"
+  printf '当前执行脚本: %s\n源机清单: %s，目标系统: %s，安装工具: %s\n' \
+    "$SCRIPT_VERSION" "$SOURCE_FAMILY" "$TARGET_FAMILY" "$TARGET_PM"
+  printf '安装缺失软件: %s\n' "$do_packages"
+  while IFS= read -r package; do
+    printf '  %s -> %s (%s)\n' "$package" "$(target_package "$package")" "$(service_unit "$package" "$TARGET_FAMILY")"
+  done <"$selected"
   printf '源机已安装的迁移服务: %s\n' "$(paste -sd ' ' "$selected")"
   printf '覆盖还原文件: %s\n' "${do_files}"
+  if $do_files && [[ "$SOURCE_FAMILY" != "$TARGET_FAMILY" ]] && grep -Fxq nginx "$selected"; then
+    printf 'Nginx 跨系列迁移会检查默认工作用户。请核对站点启用状态、模块及证书路径。\n'
+  fi
   if $do_files; then
     printf 'SSH authorized_keys: 保留目标机授权，合并去重\n'
   fi
@@ -1517,8 +1708,8 @@ restore_main() {
   if $do_services && [[ -s "$selected" ]]; then
     prepare_services "$selected"
   fi
-  if [[ ! -r "$meta_dir/apt/dpkg-packages.tsv" ]]; then
-    no_services="备份缺少 dpkg 清单"
+  if [[ "$SOURCE_FAMILY" == unknown ]]; then
+    no_services="备份缺少 dpkg 或 RPM 清单"
   fi
   if ! $do_packages; then
     record_result 跳过 "软件包" "--skip-packages"
@@ -1564,6 +1755,7 @@ restore_main() {
 main() {
   local action="${1:-}"
   case "${action}" in
+    --version|-V) printf '%s %s\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" ;;
     backup) shift; backup_main "$@" ;;
     restore) shift; restore_main "$@" ;;
     inspect|compare) shift; inspect_main "$action" "$@" ;;

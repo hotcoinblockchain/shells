@@ -162,6 +162,7 @@ class RestoreTest(unittest.TestCase):
             other = conf.parent / "untouched"
             other.write_text("local only")
             (target / "etc/fstab").write_text("original")
+            (target / "etc/os-release").write_text("ID=ubuntu\n")
             fingerprints(meta, target, case)
             (root / "id_ed25519").write_text("fixture private key")
             (root / "id_ed25519").chmod(0o600)
@@ -268,6 +269,177 @@ class RestoreTest(unittest.TestCase):
             if case in ("service", "enable"):
                 self.assertIn("[回滚成功] nginx.service", report)
             return result.stdout, (root / "calls").read_text()
+
+    def test_rpm_inventory_roundtrip(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "etc").mkdir()
+            (root / "etc/os-release").write_text('ID="alinux"\nID_LIKE="anolis"\nVERSION_ID="4"\n')
+            # Exercise real inventory creation and archive inspection. Keep all
+            # host, package and user enumeration inside this fixture.
+            stubs = r'''
+date() { echo fixture-date; }
+hostname() { echo fixture-host; }
+uname() { echo fixture-kernel; }
+getent() { :; }
+write_if_command() { :; }
+collect_fingerprint() { printf 'version\t1\n'; }
+systemctl() { :; }
+dpkg-query() { return 99; }
+rpm() {
+  [[ $1 == -qa && $2 == --qf ]] || return 1
+  printf '%s\t1.0\tx86_64\n' nginx cronie tinyproxy firewalld unrelated
+}
+collect_metadata "$PWD/.system-migrate"
+tar -cf rpm.tar .system-migrate
+main inspect -a rpm.tar
+'''
+            script = SCRIPT.read_text().replace('readonly TARGET_ROOT="/"',
+                                                'readonly TARGET_ROOT="$PWD/"')
+            script = script.replace('\nmain "$@"', stubs)
+            self.assertIn('collect_metadata "$PWD/.system-migrate"', script)
+            result = subprocess.run(
+                ["bash", "-c", script], cwd=root, env=dict(os.environ, TMPDIR=tmp),
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            meta = root / ".system-migrate"
+            self.assertIn("package_family=rpm", (meta / "manifest").read_text())
+            self.assertTrue((meta / "rpm/packages.tsv").exists())
+            self.assertFalse((meta / "apt/dpkg-packages.tsv").exists())
+            self.assertIn("nginx\ntinyproxy\ncron\nfirewalld", result.stdout)
+            self.assertNotIn("unrelated", result.stdout)
+
+    def test_cross_distribution(self):
+        for case in ("dnf", "yum", "reverse", "failed", "skip", "plan", "cron-rollback"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                target = root / "target"
+                meta = root / ".system-migrate"
+                for directory in (target / "etc/nginx", target / "sys/fs/selinux",
+                                  meta / "systemd", meta / "apt", meta / "crontabs"):
+                    directory.mkdir(parents=True, exist_ok=True)
+                (target / "sys/fs/selinux/enforce").write_text("1")
+                release = 'ID="alinux"\nID_LIKE="anolis"\nVERSION_ID="4"\n'
+                (meta / "manifest").write_text("os_id=ubuntu\nos_version=20.04\nscript_version=1.1.0\n")
+                src_unit, dst_unit = "cron.service", "crond.service"
+                if case == "reverse":
+                    release = "ID=ubuntu\nID_LIKE=debian\n"
+                    src_unit, dst_unit = dst_unit, src_unit
+                    (meta / "rpm").mkdir()
+                    (meta / "rpm/packages.tsv").write_text("cronie\t1.0\tx86_64\n")
+                else:
+                    (meta / "apt/dpkg-packages.tsv").write_text(
+                        "".join(f"{pkg}\t1\tamd64\tii \n" for pkg in
+                                ("nginx-core", "tinyproxy", "cron", "firewalld")))
+                (target / "etc/os-release").write_text(release)
+                for state in ("running", "enabled"):
+                    (meta / f"systemd/{state}-services.txt").write_text(
+                        f"{src_unit}\nnginx.service\nfirewalld.service\n")
+                (root / "crontab").write_text("10 * * * * root /bin/true\n")
+                (root / "nginx.conf").write_text("user www-data;\n# www-data\n")
+                (target / "etc/crontab").write_text("# local\n")
+                with tarfile.open(root / "dot.tar.gz", "w:gz") as t:
+                    t.add(meta, arcname=meta.name)
+                    t.add(root / "crontab", arcname="etc/crontab")
+                    if case != "reverse":
+                        t.add(root / "nginx.conf", arcname="etc/nginx/nginx.conf")
+                        t.add(root / "nginx.conf", arcname="etc/firewalld/fixture")
+                stubs = STUBS + r'''
+command() {
+  if [[ $1 == -v && $2 == dnf && $CASE == yum ]]; then return 1; fi
+  builtin command "$@"
+}
+rpm() {
+  echo "rpm $1 $2" >> calls
+  [[ -f "installed-$2" || $2 == nginx ]]
+}
+mock_install() {
+  echo "$1 $2 $3 $4" >> calls
+  if [[ $4 == tinyproxy ]]; then
+    if [[ $CASE == failed ]]; then echo 'Failed to download metadata for repo' >&2; fi
+    echo 'No match for argument: tinyproxy' >&2; return 1
+  fi
+  touch "installed-$4"
+}
+dnf() { mock_install dnf "$@"; }
+yum() { mock_install yum "$@"; }
+apt-get() { echo "apt-get $1 ${4:-}" >> calls; }
+dpkg-query() { echo "dpkg-query $3" >> calls; return 1; }
+crontab() {
+  echo "crontab $1" >> calls
+  if [[ $1 == -h ]]; then echo "[-n] [-T]"; fi
+  return 0
+}
+restorecon() { echo restorecon >> calls; }
+id() { [[ $2 != www-data ]]; }
+systemctl() {
+  echo "$1 ${2:-}" >> calls
+  case "$1" in
+    is-enabled) echo disabled; return 1 ;;
+    is-active) echo active ;;
+    cat) [[ $2 != tinyproxy.service ]] || return 1 ;;
+    reload-or-restart)
+      if [[ $CASE == cron-rollback && $2 == crond.service && ! -f retried ]]; then
+        touch retried
+        return 1
+      fi ;;
+  esac
+  return 0
+}
+'''
+                script = SCRIPT.read_text().replace('readonly TARGET_ROOT="/"',
+                                                    'readonly TARGET_ROOT="$PWD/target/"')
+                script = script.replace('/run/lock/system-migrate.lock', 'fixture.lock')
+                script = script.replace('/usr/sbin/policy-rc.d', str(root / "policy-rc.d"))
+                script = script.replace('\nmain "$@"', stubs + '\nmain "$@"')
+                self.assertIn('readonly TARGET_ROOT="$PWD/target/"', script)
+                self.assertIn("mock_install dnf", script)
+                flags = {"plan": ["--dry-run"], "skip": ["--skip-packages"]}.get(case, [])
+                result = subprocess.run(
+                    ["bash", "-c", script, "fixture", "restore", "-a", "dot.tar.gz", "-y", *flags],
+                    cwd=root, env=dict(os.environ, CASE=case, TMPDIR=tmp),
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(result.returncode, 2 if case in ("failed", "cron-rollback") else 0,
+                                 result.stdout + result.stderr)
+                if case == "plan":
+                    self.assertIn("cron -> cronie (crond.service)", result.stdout)
+                    self.assertIn("安装工具: dnf", result.stdout)
+                    self.assertFalse((root / "calls").exists())
+                    continue
+                calls = (root / "calls").read_text()
+                if case != "cron-rollback":
+                    self.assertIn(f"enable {dst_unit}", calls)
+                else:
+                    self.assertEqual((target / "etc/crontab").read_text(), "# local\n")
+                    self.assertIn("[回滚成功] crond.service", result.stdout)
+                self.assertIn(f"reload-or-restart {dst_unit}", calls)
+                self.assertNotIn(f"enable {src_unit}", calls)
+                self.assertIn("restorecon", calls)
+                if case == "reverse":
+                    self.assertIn("apt-get install cron", calls)
+                    self.assertNotIn("rpm -q", calls)
+                    self.assertIn("crontab -n", calls)
+                    continue
+                self.assertNotIn("apt-get", calls)
+                self.assertNotIn("dpkg-query", calls)
+                self.assertIn("crontab -T", calls)
+                self.assertNotIn("crontab -n", calls)
+                self.assertIn("offline --check-config", calls)
+                self.assertNotIn("enable firewalld.service", calls)
+                self.assertNotIn("reload-or-restart firewalld.service", calls)
+                self.assertEqual((target / "etc/nginx/nginx.conf").read_text(), "user nginx;\n# www-data\n")
+                if case == "skip":
+                    self.assertNotIn("-y install", calls)
+                    self.assertNotIn("rpm -q", calls)
+                else:
+                    manager = "yum" if case == "yum" else "dnf"
+                    self.assertIn(f"{manager} -y install cronie", calls)
+                    self.assertIn(f"{manager} -y install firewalld", calls)
+                    self.assertNotIn("install nginx", calls)
+                    if case != "failed":
+                        self.assertIn("[跳过] 软件包 tinyproxy", result.stdout)
 
     def test_authorized_keys(self):
         # Exercise both a normal .ssh directory and an explicit --include file.

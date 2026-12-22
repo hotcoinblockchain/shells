@@ -4,6 +4,26 @@
 
 这些脚本可能修改磁盘分区、挂载配置、SSH、firewalld、内核参数或用户配置。生产环境执行前请先检查脚本内容，并确认命令中的设备和文件路径。
 
+## 跨发行版恢复系统配置
+
+`system_migrate.sh` 1.2.0 支持读取旧版 Ubuntu 的 dpkg 清单和新版 RPM 清单。把新版脚本和备份包放到目标机，先查看当前脚本版本和恢复计划。
+
+```bash
+./system_migrate.sh --version
+sudo ./system_migrate.sh restore -a dot.tar.gz --dry-run
+```
+
+恢复计划会分别显示备份脚本版本和当前执行版本。以 Ubuntu 20.04 迁移到 Alibaba Cloud Linux 4 为例，源机清单应为 `deb`，目标系统为 `rpm`，安装工具优先使用 `dnf`，其次使用 `yum`。已有软件包不会重装，脚本只使用已配置的软件源。确认主机、服务和覆盖范围后执行恢复。
+
+```bash
+sudo ./system_migrate.sh restore -a dot.tar.gz
+```
+
+- Debian 系列的 `cron.service` 与 RPM 系列的 `crond.service` 双向映射，对应软件包为 `cron` 和 `cronie`。
+- 跨系列恢复只转换缺失的 Nginx 默认工作用户。请核对站点、模块、证书和文件权限，脚本不会自动启用 `sites-available` 中的站点。
+- 跨系列恢复保留目标机已有 firewalld 状态。先核对网卡、zone 和 SSH 管理端口，再决定是否启用或重载服务。
+- 目标机原配置保存在 `/var/backups/system-migrate.*`。退出码 `0` 可能包含跳过项，`2` 表示存在失败项，需检查恢复及回滚汇总。软件包安装产生的副作用无法完整回滚。
+
 ## Ubuntu 无交互升级
 
 以下命令适用于 Ubuntu。当前版本的软件包升级与跨 Ubuntu 发行版升级是两个独立步骤。跨版本升级前先备份业务数据和系统配置，并准备云盘快照或控制台访问。
