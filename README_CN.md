@@ -298,13 +298,30 @@ curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devop
 
 ### 系统日志清理
 
-清理并轮转系统日志。默认保留 30 天，并将 `/var/log` 总大小限制为 5GB：
+保存或查看默认值不会清理日志，也不会创建定时任务。配置保存在 `/etc/cleanup-system-logs.conf`，只指定一项时另一项保持不变。未配置时使用 30 天和 5G。超过容量上限时可能提前删除旧归档。
+
+```bash
+sudo bash devops/cleanup-system-logs.sh --set-defaults --days 7 --max-size 2G --rotate-interval daily
+bash devops/cleanup-system-logs.sh --show-defaults
+```
+
+轮转周期支持 `daily`（默认）、`weekly` 和 `monthly`。旧配置自动使用每天轮转。单独传入 `--rotate-interval` 只影响本次执行，加上 `--set-defaults` 才会持久化。将脚本保存到本地后，执行以下命令安装或更新定时器。
+
+```bash
+sudo bash devops/cleanup-system-logs.sh --install-timer
+systemctl list-timers --all cleanup-system-logs.timer
+journalctl -u cleanup-system-logs.service -n 50
+```
+
+定时器每天按服务器本地时间 03:00 运行，关机错过后会补跑。安装副本位于 `/usr/local/sbin/cleanup-system-logs.sh`，每次读取最新配置。即使选择每周或每月轮转，过期和容量清理仍每天执行。脚本按自然日、周一开始的自然周或自然月记录 journal 轮转及 logrotate 检查时间。各服务独立的轮转规则和系统原有定时器仍然生效，超出容量上限可能提前强制轮转普通日志。停用定时器并保留配置可执行 `sudo bash devops/cleanup-system-logs.sh --disable-timer`。
+
+按当前默认值执行清理：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devops/cleanup-system-logs.sh | sudo bash
 ```
 
-指定日志保留天数和容量上限：
+仅本次指定日志保留天数和容量上限：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devops/cleanup-system-logs.sh | sudo bash -s -- --days 90 --max-size 2G

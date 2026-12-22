@@ -297,13 +297,30 @@ The commands above execute the current `main` branch directly. For production sy
 
 ### System Log Cleanup
 
-Clean and rotate system logs. The defaults retain logs for up to 30 days and limit `/var/log` to 5GB:
+Save or inspect defaults without cleaning logs. Settings persist in `/etc/cleanup-system-logs.conf`. Omitted values stay unchanged. Without a config file the defaults are 30 days and 5G. The size limit may remove archives earlier. This does not schedule cleanup.
+
+```bash
+sudo bash devops/cleanup-system-logs.sh --set-defaults --days 7 --max-size 2G --rotate-interval daily
+bash devops/cleanup-system-logs.sh --show-defaults
+```
+
+Use `--rotate-interval daily` (default), `weekly` or `monthly`. Add `--set-defaults` to persist the choice. Existing two-field configurations default to daily. Install or update the timer from a local script file.
+
+```bash
+sudo bash devops/cleanup-system-logs.sh --install-timer
+systemctl list-timers --all cleanup-system-logs.timer
+journalctl -u cleanup-system-logs.service -n 50
+```
+
+The timer runs cleanup daily at 03:00 local time and catches up after downtime. The installed copy at `/usr/local/sbin/cleanup-system-logs.sh` reads the saved defaults each time. Journal rotation and logrotate checks use calendar days, ISO weeks or months. Per-service logrotate rules and independent OS timers still apply. Going over the size cap can force an earlier rotation. To stop scheduling without losing settings, run `sudo bash devops/cleanup-system-logs.sh --disable-timer`.
+
+Run with the saved defaults:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devops/cleanup-system-logs.sh | sudo bash
 ```
 
-Specify the retention period and maximum size:
+Override retention and size for one run:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/devops/cleanup-system-logs.sh | sudo bash -s -- --days 90 --max-size 2G
