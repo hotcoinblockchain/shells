@@ -1450,7 +1450,7 @@ install_rpm_package() {
 
 # Pin the remote installer to the reviewed copy shipped with this revision.
 F2B_FALLBACK=false
-readonly F2B_INSTALLER_SHA="508bfd58b4bf57d7e6e89a7e3c71b810a6cc24a25a18ffecee5b661402eb9bf7"
+readonly F2B_INSTALLER_SHA="00f1aeb011925ac302607ad65357cf28df6fee451dd2c2c9fbd1e5806167827c"
 install_migration_fail2ban() {
   local script="$TEMP_DIR/fail2ban-installer.sh"
   if [[ $TARGET_FAMILY == deb ]]; then

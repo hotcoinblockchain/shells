@@ -53,7 +53,7 @@ sudo bash install/fail2ban.sh
 sudo fail2ban-client status sshd
 ```
 
-Anolis OS 和 Alibaba Cloud Linux 优先使用已启用仓库中的 `fail2ban`，缺包时尝试 `fail2ban-server`。脚本检测 Python systemd 日志绑定，按需安装后端依赖。如果缺少绑定且 rsyslog 正在运行、`/var/log/secure` 可读，则改为监视该文件，请确认 SSH 日志实际写入。两个 RPM 都无法提供服务时，下载 [Fail2Ban 1.1.1 官方源码](https://github.com/fail2ban/fail2ban/releases/tag/1.1.1)，校验 SHA-256，再通过系统 Python 3.8+ 创建独立环境 `/opt/fail2ban-1.1.1`，共享系统日志绑定。需要 venv、sqlite3、GNU tar 和 HTTPS 访问 codeload.github.com。已有残缺安装时停止，避免覆盖。
+Anolis OS 和 Alibaba Cloud Linux 优先使用已启用仓库中的 `fail2ban`，缺包时尝试 `fail2ban-server`。脚本检测 Python systemd 日志绑定，按需安装后端依赖。如果缺少绑定且 rsyslog 正在运行、`/var/log/secure` 可读，则改为监视该文件，请确认 SSH 日志实际写入。两个 RPM 都无法提供服务时，通过 GitHub API 查询 [Fail2Ban 最新正式 Release](https://github.com/fail2ban/fail2ban/releases/latest)，下载对应源码与签名，使用 GPG 校验签名和预设的发布密钥指纹，再通过系统 Python 3.8+ 创建独立环境 `/opt/fail2ban-<版本>`，共享系统日志绑定。需要 venv、sqlite3、GNU tar、GnuPG，并能访问 GitHub API、GitHub 发布附件、codeload.github.com 和 keyserver.ubuntu.com。查询或验签失败会停止安装。已正常安装的实例不会自动升级。已有残缺安装时停止，避免覆盖。
 
 优先使用运行中的 firewalld 和 rich rules，否则使用 nftables。独立运行时验证配置、启动服务并检查 sshd jail。`--install-only` 仅安装和校验配置，不主动启停服务，供迁移调用。源码安装失败时清理本次程序和服务单元，已安装的依赖和已补齐的默认配置可能保留。脚本不会在这些系统上自动安装通用 EPEL 源。
 

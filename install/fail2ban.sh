@@ -93,9 +93,8 @@ diagnose() {
     "$PACKAGE_MANAGER" list --showduplicates 'fail2ban*' python3-systemd
 }
 
-readonly F2B_VERSION=1.1.1
-readonly F2B_SHA=4be0ea0488e32de260058462a44a040f0542cd26a9fb6fa6d2514f9dd8ec1609
-readonly PREFIX="/opt/fail2ban-$F2B_VERSION"
+readonly RELEASE_KEY=8738559E26F671DF9E2C6D9E683BF1BEBD0A882C
+PREFIX=""
 readonly UNIT=/etc/systemd/system/fail2ban.service
 WORK=""
 SOURCE_PENDING=false
@@ -113,27 +112,61 @@ has_server() {
         systemctl cat fail2ban.service >/dev/null 2>&1
 }
 
+fetch_release_file() {
+    curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 \
+        --proto '=https' --proto-redir '=https' "$1" -o "$2"
+}
+
+latest_release() {
+    /usr/bin/python3 - "$1" <<'PYTHON'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    release = json.load(stream)
+tag = release["tag_name"]
+if release["draft"] or release["prerelease"] or not re.fullmatch(r"v?[0-9]+(?:\.[0-9]+){2,3}", tag):
+    sys.exit("拒绝非正式版本或无效的 Release 标签")
+print(tag)
+PYTHON
+}
+
+verify_release() {
+    local home="$WORK/gnupg"
+    mkdir -m 0700 "$home"
+    gpg --batch --homedir "$home" --dearmor -o "$home/release.gpg" "$WORK/key.asc"
+    gpg --batch --homedir "$home" --no-default-keyring --keyring "$home/release.gpg" --status-fd 1 --verify "$WORK/src.asc" "$WORK/src.tgz" > "$WORK/status" ||
+        die "Fail2Ban 源码签名无效"
+    grep -Fq "[GNUPG:] VALIDSIG $RELEASE_KEY " "$WORK/status" ||
+        die "Fail2Ban 发布密钥指纹不匹配"
+}
+
 install_source() {
-    local src bin cmd site
-    for cmd in "$PREFIX" "$UNIT" /usr/local/bin/fail2ban-{client,server,regex}; do
+    local src bin cmd site tag version
+    for cmd in "$UNIT" /usr/local/bin/fail2ban-{client,server,regex}; do
         [[ ! -e $cmd && ! -L $cmd ]] || die "拒绝覆盖现有安装：$cmd"
     done
     if command -v fail2ban-client >/dev/null || command -v fail2ban-server >/dev/null ||
         systemctl cat fail2ban.service >/dev/null 2>&1; then
         die "检测到不完整的 Fail2Ban 安装，请先修复，避免混用 RPM 和源码"
     fi
-    for cmd in curl tar gzip sha256sum python3; do
+    for cmd in curl tar gzip python3; do
         command -v "$cmd" >/dev/null || "$PACKAGE_MANAGER" -y install "$cmd"
     done
     /usr/bin/python3 -c 'import venv, sqlite3, sys; sys.exit(sys.version_info < (3, 8))' ||
         die "源码安装需要系统 Python 3.8+、venv 和 sqlite3"
     WORK=$(mktemp -d /var/tmp/fail2ban.XXXXXXXX)
-    log "下载并校验 Fail2Ban $F2B_VERSION"
-    curl -q -fsSL --retry 3 --connect-timeout 15 --max-time 180 --proto '=https' --proto-redir '=https' \
-        "https://codeload.github.com/fail2ban/fail2ban/tar.gz/refs/tags/$F2B_VERSION" -o "$WORK/src.tgz"
-    printf '%s  %s\n' "$F2B_SHA" "$WORK/src.tgz" | sha256sum -c -
+    command -v gpg >/dev/null || "$PACKAGE_MANAGER" -y install gnupg2
+    fetch_release_file https://api.github.com/repos/fail2ban/fail2ban/releases/latest "$WORK/release.json"
+    tag=$(latest_release "$WORK/release.json")
+    version=${tag#v}
+    PREFIX="/opt/fail2ban-$version"
+    [[ ! -e $PREFIX && ! -L $PREFIX ]] || die "拒绝覆盖现有安装：$PREFIX"
+    log "下载并验证 Fail2Ban 最新正式版 $tag"
+    fetch_release_file "https://codeload.github.com/fail2ban/fail2ban/tar.gz/refs/tags/$tag" "$WORK/src.tgz"
+    fetch_release_file "https://github.com/fail2ban/fail2ban/releases/download/$tag/$tag.tar.gz.asc" "$WORK/src.asc"
+    fetch_release_file "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x$RELEASE_KEY" "$WORK/key.asc"
+    verify_release
     tar -xzf "$WORK/src.tgz" --no-same-owner -C "$WORK"
-    src="$WORK/fail2ban-$F2B_VERSION"
+    src="$WORK/fail2ban-$version"
     bin="$PREFIX/bin"
     mkdir -p /opt /usr/local/bin
     mkdir "$PREFIX"
@@ -147,7 +180,7 @@ install_source() {
         sed "1s|^.*$|#!$PYTHON|" "$src/bin/$cmd" > "$bin/$cmd"
         chmod 0755 "$bin/$cmd"
     done
-    "$bin/fail2ban-client" -V
+    [[ $("$bin/fail2ban-client" -V) == "$version" ]] || die "源码版本与 Release 不一致"
     sed 's/^before = paths-debian.conf$/before = paths-fedora.conf/' "$src/config/jail.conf" > "$WORK/jail.conf"
     mv "$WORK/jail.conf" "$src/config/jail.conf"
     tar -C "$src/config" -cf - . | tar --skip-old-files -C /etc/fail2ban -xf -
@@ -170,8 +203,10 @@ install_anolis() {
         done
         has_server || install_source
     fi
-    if [[ -x $PREFIX/bin/python3 && /usr/local/bin/fail2ban-client -ef $PREFIX/bin/fail2ban-client ]]; then
-        PYTHON="$PREFIX/bin/python3"
+    local client
+    client=$(readlink -f /usr/local/bin/fail2ban-client 2>/dev/null || true)
+    if [[ $client =~ ^/opt/fail2ban-[0-9.]+/bin/fail2ban-client$ ]]; then
+        PYTHON="${client%/*}/python3"
     fi
     if ! has_journal; then
         "$PACKAGE_MANAGER" -y install python3-systemd || log "未能安装 python3-systemd"
