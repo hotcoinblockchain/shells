@@ -122,6 +122,31 @@ source ~/.bashrc
 
 已有 Docker CE 或旧版系统 Docker 的主机会沿用原引擎。使用 `setup /data/docker` 设置 Docker 数据目录，或使用 `compose` 单独安装最新版 `/usr/local/bin/docker-compose`。
 
+### Docker 与 containerd 数据迁移
+
+[Docker 的 data-root 不控制独立 containerd 的镜像目录](https://docs.docker.com/engine/daemon/#daemon-data-directory)。如果 Docker 已在 `/data/docker`，镜像仍在 `/var/lib/containerd`，请在维护窗口内从仓库根目录运行以下命令。
+
+```shell
+sudo bash install/docker.sh status
+sudo bash install/docker.sh migrate-containerd /data/containerd
+sudo bash install/docker.sh status
+docker image ls
+docker ps -a
+```
+
+- `status` 显示运行中的 Docker 存储驱动、Image Store 检测结果、Docker 根目录和 containerd 配置中的 `root`、`state`。迁移前请用 `systemctl cat containerd` 核对服务参数，并确认数据盘已挂载且空间充足。
+- `migrate-containerd /data/containerd` 只迁移独立 containerd 的持久化目录，不改 `daemon.json`、运行时 `state` 或存储驱动。
+- `setup /data/docker`、`install /data/docker` 和 `migrate /data/docker` 检测到 `driver-type=io.containerd.snapshotter.v1` 且 containerd 使用默认目录时，会把它一起迁到同级的 `/data/containerd`。传统 `overlay2` 和已有的自定义 containerd 目录保持不变。配置 Docker 时会按原顺序去重 `registry-mirrors`。
+- 已有 Docker 停机时无法自动判断存储驱动。需要同时迁移两个目录时，显式运行 `sudo bash install/docker.sh migrate /data/docker /data/containerd`。第二个目录也可用于覆盖自定义路径。
+
+迁移适用于由 systemd 管理的独立 Docker 主机，需要 Python 3、rsync 和 containerd 提供的 `ctr`。新目标必须为空，两个目录不能相同或互相嵌套。启用 SELinux 的主机请预先配置新目录的文件上下文。脚本检测到其他 containerd 命名空间或正在运行的 `--rm` 容器时会中止。
+
+迁移期间会停止运行中的容器及相关服务，检查残留进程和挂载，然后用 rsync 复制。脚本在修改 `/etc/docker/daemon.json` 或 `/etc/containerd/config.toml` 前将原文件备份为同目录下的 `*.bak.时间戳`。启动服务后核对目录和停机前可读取的镜像、容器清单，再尝试恢复原先运行的容器。目录和配置已符合要求时，重复执行会跳过复制和重启。
+
+配置切换或验证失败时会尝试恢复原配置和服务，保留源目录和已复制的数据。重试前请检查目标副本或改用空目录。软件包安装不参与回滚。若验证通过后业务容器启动失败，新目录可能已有写入，脚本会保留新配置并报错，请检查 `docker ps -a`。确认业务正常前请保留旧目录，脚本不会自动删除。
+
+### 安装和服务管理
+
 ```shell
 # 默认仅显示 usage
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | bash
