@@ -158,7 +158,21 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- compose
 ```
 
-If Docker has moved but images are still in `/var/lib/containerd`, run `sudo bash install/docker.sh status`. For a dedicated containerd instance, run `sudo bash install/docker.sh migrate-containerd /data/containerd` during a maintenance window. See [Docker storage migration](install/README.MD#docker-与-containerd-数据迁移) for automatic detection and two-directory examples.
+### Docker and containerd storage
+
+Check the storage driver and data directories before and after migration.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- status
+```
+
+If Docker has moved but images are still in `/var/lib/containerd`, move only the dedicated containerd data to `/data/containerd`. **This stops running containers.** Use a maintenance window and an empty destination on the mounted data disk.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- migrate-containerd /data/containerd
+```
+
+See [Docker storage migration](install/README.MD#docker-与-containerd-数据迁移) for automatic detection and two-directory examples.
 
 ### Proxy and Security
 

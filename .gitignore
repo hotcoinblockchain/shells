@@ -1,0 +1,22 @@
+# macOS and local editor state
+.DS_Store
+._*
+*.swp
+*.swo
+*~
+/.idea/workspace.xml
+/.idea/shelf/
+
+# Python tests and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Local configuration and script output
+.env
+.env.local
+*.log
+*.tmp
+*.bak
+*.bak.[0-9]*

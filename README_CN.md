@@ -157,7 +157,21 @@ curl -sSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/instal
 curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- compose
 ```
 
-Docker 已迁走但镜像仍在 `/var/lib/containerd` 时，先运行 `sudo bash install/docker.sh status`。确认使用独立 containerd 后，在维护窗口运行 `sudo bash install/docker.sh migrate-containerd /data/containerd`。自动联动迁移和双目录参数见 [Docker 数据迁移](install/README.MD#docker-与-containerd-数据迁移)。
+### Docker 与 containerd 存储
+
+迁移前后都可以用这条命令查看存储驱动和数据目录。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- status
+```
+
+如果 Docker 已迁走但镜像仍在 `/var/lib/containerd`，可单独迁移 Docker 专用的 containerd 数据到 `/data/containerd`。**迁移会停止运行中的容器**，请在维护窗口执行，并确认数据盘已挂载、目标目录为空。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- migrate-containerd /data/containerd
+```
+
+自动联动迁移和双目录参数见 [Docker 数据迁移](install/README.MD#docker-与-containerd-数据迁移)。
 
 ### 代理与安全
 

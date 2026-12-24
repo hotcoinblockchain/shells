@@ -124,7 +124,19 @@ source ~/.bashrc
 
 ### Docker 与 containerd 数据迁移
 
-[Docker 的 data-root 不控制独立 containerd 的镜像目录](https://docs.docker.com/engine/daemon/#daemon-data-directory)。如果 Docker 已在 `/data/docker`，镜像仍在 `/var/lib/containerd`，请在维护窗口内从仓库根目录运行以下命令。
+[Docker 的 data-root 不控制独立 containerd 的镜像目录](https://docs.docker.com/engine/daemon/#daemon-data-directory)。迁移前后都可以远程查看存储驱动和数据目录。
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- status
+```
+
+如果 Docker 已在 `/data/docker`，镜像仍在 `/var/lib/containerd`，可单独迁移 Docker 专用的 containerd 数据。**迁移会停止运行中的容器**，请在维护窗口执行，并确认数据盘已挂载、目标目录为空。
+
+```shell
+curl -fsSL https://raw.githubusercontent.com/hotcoinblockchain/shells/main/install/docker.sh | sudo bash -s -- migrate-containerd /data/containerd
+```
+
+如果已下载仓库，也可以从仓库根目录执行以下命令。
 
 ```shell
 sudo bash install/docker.sh status
