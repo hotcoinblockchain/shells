@@ -60,7 +60,8 @@ Docker 安装、配置和数据迁移工具（支持 Debian、Ubuntu、Alibaba C
 
 说明：
   - 不传参数时只显示本帮助，不执行任何修改。
-  - install/setup 会同时把最新版 docker-compose 安装到 /usr/local/bin。
+  - install/setup 使用系统 Compose 插件，缺少 docker-compose 时添加兼容入口。
+  - 仅 compose 子命令下载独立版，可用 COMPOSE_RELEASE_BASE 指定可信内网发布源。
   - Alibaba Cloud Linux 4 RPM 版默认使用系统仓库的 Moby，已有 Docker CE 时沿用 CE。
   - VERSION 可写成 5.1.4 或 v5.1.4；省略时从 Docker Compose 官方最新发布解析。
   - migrate/setup 要求目标目录为空；迁移成功后不会删除原数据。
@@ -279,6 +280,36 @@ installed_compose_version() {
     printf '%s\n' "${version%%[[:space:]]*}"
 }
 
+compose_wrapper() {
+    printf '%s\n' '#!/bin/sh' 'exec docker compose "$@"'
+}
+
+ensure_compose_command() {
+    local version
+    # The distro plugin works before dockerd starts, including on isolated hosts.
+    if ! version=$(docker compose version --short 2>/dev/null) || [[ -z $version ]]; then
+        if installed_compose_version "$DOCKER_COMPOSE_BIN" >/dev/null; then
+            log "Compose 插件不可用，沿用已有独立版 $DOCKER_COMPOSE_BIN"
+            return
+        fi
+        die "系统 Compose 插件不可用，请检查 docker compose version 或用 compose VERSION 从可信发布源安装独立版"
+    fi
+    log "使用系统 Docker Compose 插件 ${version}，跳过独立版下载"
+    if [[ -e $DOCKER_COMPOSE_BIN || -L $DOCKER_COMPOSE_BIN ]] || command -v docker-compose >/dev/null; then
+        log "保留已有 docker-compose 入口"
+        return
+    fi
+    mkdir -p -- "$(dirname "$DOCKER_COMPOSE_BIN")"
+    COMPOSE_TARGET_TMP=$(mktemp "$(dirname "$DOCKER_COMPOSE_BIN")/.docker-compose.tmp.XXXXXX")
+    compose_wrapper > "$COMPOSE_TARGET_TMP"
+    chmod 0755 "$COMPOSE_TARGET_TMP"
+    "$COMPOSE_TARGET_TMP" version --short >/dev/null || die "docker-compose 兼容入口验证失败"
+    ln -- "$COMPOSE_TARGET_TMP" "$DOCKER_COMPOSE_BIN"
+    rm -f -- "$COMPOSE_TARGET_TMP"
+    COMPOSE_TARGET_TMP=""
+    log "已创建 docker-compose 兼容入口 $DOCKER_COMPOSE_BIN"
+}
+
 install_docker_compose() {
     local requested_version=${1:-}
     local version
@@ -306,7 +337,8 @@ install_docker_compose() {
     checksum_url="${download_url}.sha256"
 
     if current_version=$(installed_compose_version "${DOCKER_COMPOSE_BIN}"); then
-        if [[ ${current_version} == "${plain_version}" ]]; then
+        if [[ ${current_version} == "${plain_version}" ]] &&
+            ! cmp -s "$DOCKER_COMPOSE_BIN" <(compose_wrapper); then
             log "docker-compose 已是目标版本：v${current_version}"
             COMPOSE_COMMITTED=true
             return
@@ -693,7 +725,7 @@ main() {
             [[ $# -le 2 ]] || die "install 最多接受一个 DATA_DIR 参数"
             prepare_mutation "$@"
             install_docker
-            install_docker_compose
+            ensure_compose_command
             if [[ -n ${2:-} ]]; then
                 migrate_data "$2" true
             else
@@ -732,7 +764,7 @@ main() {
             [[ $# -eq 2 ]] || die "用法：docker.sh setup DATA_DIR"
             prepare_mutation "$@"
             install_docker
-            install_docker_compose
+            ensure_compose_command
             migrate_data "$2" true
             ;;
         status)

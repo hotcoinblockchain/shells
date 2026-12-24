@@ -116,6 +116,10 @@ source ~/.bashrc
 
 支持 Debian、Ubuntu 和 Alibaba Cloud Linux 2/3/4 RPM 版。2/3 使用 Docker CE 兼容仓库。
 4 默认通过 DNF 安装系统仓库的 Moby 和 Compose 插件，提供 `docker` 和 `docker compose` 命令。
+在大陆内网使用 `install` 或 `setup` 时，脚本会检查 `docker compose version --short`，复用系统插件，跳过 GitHub Release 下载。缺少旧命令时创建 `/usr/local/bin/docker-compose`，将参数转交给 `docker compose`，已有入口保持不变。安装引擎和 rsync 仍需要访问对应软件源。
+
+如果之前卡在下载 Compose，确认数据盘已挂载且目标目录为空后，可用新版脚本重新运行 `sudo bash install/docker.sh setup /data/docker`。需要独立版时，可指定可信的内网镜像和版本，例如 `sudo env COMPOSE_RELEASE_BASE=https://mirror.example.com/docker/compose/releases bash install/docker.sh compose 5.8.1`。镜像需提供 `download/v5.8.1/docker-compose-linux-<架构>` 及同名 `.sha256` 文件。
+
 已有 Docker CE 或旧版系统 Docker 的主机会沿用原引擎。使用 `setup /data/docker` 设置 Docker 数据目录，或使用 `compose` 单独安装最新版 `/usr/local/bin/docker-compose`。
 
 ```shell
